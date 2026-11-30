@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { loadOfficial } from './helpers/official-anchor.ts'
 import { runOfficialBash, runOfficialSearch } from '../src/index.ts'
 import { clearSupersededRoots, mapRemoteToLocal, PRESENT_CACHE_DIR, setRemoteRootOverride } from '../src/router.ts'
 
@@ -30,15 +31,9 @@ test('official glob/grep keep a missing path undefined', async () => {
 })
 
 
-const ANCHOR = (await import('node:path')).join((await import('node:path')).dirname(process.execPath), '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
-let searchModule: any
-try {
-  const { createRequire } = await import('node:module')
-  const { pathToFileURL } = await import('node:url')
-  searchModule = await import(pathToFileURL(createRequire(ANCHOR).resolve('@deepseek-ai/dsh-tool-fs-search')).href)
-} catch {
-  searchModule = undefined
-}
+// Resolved through the shared anchor: `process.execPath` only has the global
+// install layout, which a CI runner does not.
+const searchModule: any = await loadOfficial('@deepseek-ai/dsh-tool-fs-search')
 
 test('official runRipgrep uses placeholder workingDirectory and complete collected output', { skip: searchModule === undefined ? 'official fs-search package unavailable' : false }, async () => {
   let captured: any

@@ -199,3 +199,31 @@ export function renderFailureGuide(failure, error) {
   }
   for (const line of renderGuide(guide)) error(line)
 }
+
+/**
+ * Parse the `node --test` summary block.
+ *
+ * The block is the LAST run of lines that starts with a `tests N` line. Taking
+ * the first match let an earlier line shaped like `  tests 3` win, which turns
+ * a failing run into a passing-looking count and defeats the zero-test guard.
+ *
+ * Lives here rather than in `upgrade.mjs` because `test-gate.mjs` needs the same
+ * parse to decide whether `npm test` proved anything.
+ */
+export function testCounts(text) {
+  const lines = String(text).split(/\r?\n/u)
+  let start = -1
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (/^\s*\S*\s*tests\s+\d+/u.test(lines[index])) {
+      start = index
+      break
+    }
+  }
+  if (start === -1) return undefined
+  const block = lines.slice(start).join('\n')
+  const read = name => {
+    const match = new RegExp(`(?:^|\\n)\\s*[^\\w\\s]*\\s*${name}\\s+(\\d+)`, 'u').exec(block)
+    return match === null ? undefined : Number(match[1])
+  }
+  return { tests: read('tests'), pass: read('pass'), fail: read('fail'), skipped: read('skipped') }
+}

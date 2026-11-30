@@ -264,7 +264,45 @@ function candidateDshRoots(env: NodeJS.ProcessEnv): string[] {
   return [...new Set(roots)]
 }
 
-function resolvePackageJson(specifier: string, fromDir: string, allowedRoot: string): string | undefined {
+/**
+ * Resolve a package's `package.json`, refusing anything outside the DSH install.
+ *
+ * Exported so integration specs copy the real packages from wherever this
+ * installation actually put them. A nested `npm i -g` install keeps them under
+ * `dsh/node_modules`, while a hoisted/local install flattens them next to `dsh`
+ * in `node_modules/@deepseek-ai/`; a spec that assumes one layout fails on the
+ * other, which is exactly how CI broke.
+ *
+ * `allowedRoot` is the boundary the callers pass (the DSH root and its parent),
+ * so the guard still refuses a package resolved from outside the installation.
+ */
+/**
+ * A file inside one official package, located the way Node would.
+ *
+ * Where a package lives depends on how DSH was installed: a global `npm i -g`
+ * nests it under `<dshRoot>/node_modules/@deepseek-ai/`, a hoisted local install
+ * flattens it beside `dsh` in `node_modules/@deepseek-ai/`. Reading only the
+ * nested path made every probe silently report "package absent" on a flattened
+ * install, which callers treat as "nothing to verify" rather than drift.
+ *
+ * `./lib/index.js` is usually NOT an exported subpath, so the manifest — always
+ * exported — is resolved first and the file is joined from its directory.
+ */
+export function locateOfficialFile(dshRoot: string, name: string, file: string): string {
+  const nested = join(dshRoot, 'node_modules', '@deepseek-ai', name, file)
+  if (existsSync(nested)) return nested
+  try {
+    const require = createRequire(join(dshRoot, '__dsh_official__.js'))
+    const manifest = require.resolve(`@deepseek-ai/${name}/package.json`)
+    return join(dirname(manifest), file)
+  } catch {
+    // Not found either way: the caller's readFileSync throws, which is the
+    // "absent package" path both probes already handle.
+    return nested
+  }
+}
+
+export function resolvePackageJson(specifier: string, fromDir: string, allowedRoot: string): string | undefined {
   try {
     const require = createRequire(join(fromDir, '__dsh_resolve__.js'))
     const resolved = require.resolve(specifier, { paths: [fromDir] })
@@ -687,7 +725,7 @@ export interface PresentContractProbe {
 export function probePresentContract(dshRoot: string): PresentContractProbe {
   let source = ''
   try {
-    source = readFileSync(join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh-tool-present', 'lib', 'index.js'), 'utf8')
+    source = readFileSync(locateOfficialFile(dshRoot, 'dsh-tool-present', join('lib', 'index.js')), 'utf8')
   } catch {
     // No package is not drift: a slimmed composition may not mount `present` at
     // all, and `runPresent` is never reached then. Reported as `installed:

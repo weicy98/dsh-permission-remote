@@ -152,7 +152,15 @@ npm run typecheck
 npm run build
 ```
 
-`lib/` 是安装入口，改完源码需要重新构建；`npm run test:ci` 需要本机装有 DSH 0.2.2，`npm test` 在找不到时会把官方工具集成用例跳过。
+`lib/` 是安装入口，改完源码必须重新构建——`npm test` 会先跑 `check:lib`，把 `lib/` 与当前 `src/` 的构建结果逐字节比较，过期或缺失就直接失败，而不是拿旧产物把用例跑绿。
+
+`npm test` 和 `npm run test:ci` 都包了一层 `test-gate.mjs`：只要有任何用例被跳过、用例数为 0、或没跑出汇总，就以非 0 退出，因为跳过等于没证明。跳过只有三种来源——本机没有官方 DSH 工具包、没有 `bash`、没有 `rg`，失败信息会点名装什么。想看不带门禁的原始输出用 `npm run test:raw`。`npm run test:ci` 额外设 `DSH_REQUIRE_OFFICIAL_TOOLS=1`，让缺包变成带说明的失败而不是跳过。
+
+集成用例（`official-tools` / `remote-bash` / `remote-search` / `present-e2e` / 终端契约）要对着**真实的 DSH 安装**跑。它们统一通过 `tests/helpers/official-anchor.ts` 定位 DSH，位置来自 `DSH_INSTALL_ROOT`，或从运行中的进程向上找。本机是全局安装时不用设；装成普通依赖（或跑在 CI 里）就要设：
+
+```sh
+DSH_INSTALL_ROOT=/path/to/node_modules/@deepseek-ai/dsh npm run test:ci
+```
 
 ### 发布
 
@@ -164,9 +172,9 @@ git commit -am "发布 0.22.2"
 git tag v0.22.2 && git push --tags
 ```
 
-工作流在发布前依次跑：`npm ci` → 装一份 DSH 供集成用例使用 → 重新构建并校验 `lib/` 与源码一致 → `typecheck` → `test:ci` → 校验 tag 与 `package.json` 一致 → 从 tarball 装一遍确认能加载 → `npm publish --provenance`。任何一步不过就不发。
+工作流在发布前依次跑：`npm ci` → 装一份 DSH 供集成用例使用 → 重新构建并校验 `lib/` 与源码一致 → `typecheck` → `test:ci`（零 skip）→ 校验 tag 与 `package.json` 一致 → 从 tarball 装一遍确认能加载 → `npm publish --provenance`。任何一步不过就不发。
 
-`lib/` 由本机构建后提交。CI 会重新构建一次并对比 `lib/`，与当前源码不一致就拒绝发布。
+`lib/` 由本机构建后提交，CI 只校验不重建——`check:lib` 保证提交进去的产物就是当前源码的产物。
 
 首次发布前，包所有者要在 npm 上登记这个工作流为可信发布者：
 
@@ -293,7 +301,15 @@ npm run typecheck
 npm run build
 ```
 
-`lib/` is the install entry point; rebuild after changing source.
+`lib/` is the install entry point, so rebuild after changing source: `npm test` runs `check:lib` first, which rebuilds in memory and compares bytes against the committed `lib/`. A stale or missing bundle fails the run instead of letting the suite pass against old output.
+
+Both `npm test` and `npm run test:ci` go through `test-gate.mjs`, which exits non-zero when any test was skipped, when zero tests ran, or when no summary was produced — a skipped test proves nothing. Skips have three sources (no official DSH tool packages, no `bash`, no `rg`) and the failure names them. `npm run test:raw` prints the raw `node --test` output without the gate. `npm run test:ci` additionally sets `DSH_REQUIRE_OFFICIAL_TOOLS=1`, turning a missing install into a failure that names the cause.
+
+The integration specs need a real DSH installation. They locate it through `tests/helpers/official-anchor.ts`, which uses `DSH_INSTALL_ROOT` or walks up from the running process, so a global install needs no configuration while a normal dependency install (or CI) needs the variable:
+
+```sh
+DSH_INSTALL_ROOT=/path/to/node_modules/@deepseek-ai/dsh npm run test:ci
+```
 
 ### Releasing
 
@@ -307,7 +323,7 @@ git tag v0.22.2 && git push --tags
 
 Before publishing, the workflow runs `npm ci`, installs a DSH build for the integration specs, `typecheck`, `test:ci` (zero skips), checks the tag against `package.json`, installs the packed tarball to prove it loads, then `npm publish --provenance`. Any failing step stops the release.
 
-`lib/` is built locally and committed. CI rebuilds it and fails the release when the committed bundle does not match the current source.
+`lib/` is built locally and committed; CI only verifies it. `check:lib` guarantees the committed bundle is what the current source builds.
 
 Once, as the package owner, register this workflow as a trusted publisher:
 

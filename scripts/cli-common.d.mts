@@ -33,3 +33,11 @@ export declare function probeFailures(env: NodeJS.ProcessEnv): readonly string[]
 
 /** Print one probe failure's guide row, or an honest no-row fallback. */
 export declare function renderFailureGuide(failure: string, error: (line: string) => void): void
+
+/**
+ * Parse the `node --test` summary block.
+ *
+ * Shared by `upgrade.mjs` and `test-gate.mjs` so both read the same counts from
+ * the same parse.
+ */
+export declare function testCounts(text: string): { tests?: number, pass?: number, fail?: number, skipped?: number } | undefined

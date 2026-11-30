@@ -116,6 +116,12 @@ missing official packages, missing bash, missing `rg` — and a skipped test
 proves nothing about the build. `DSH_REQUIRE_OFFICIAL_TOOLS=1` only converts the
 first kind into failures, so the skip check covers all three; the error names
 the sources and points at `npm test`, which prints each reason next to its test.
+
+`npm test` now applies this same rule on its own (`scripts/test-gate.mjs`): a
+skip, a pattern that matched nothing, a missing summary, or a crash all exit
+non-zero, so the gate can no longer disagree with a plain `npm test`. `npm run
+test:raw` remains for the ungated output, and `npm test` also refuses a `lib/`
+that fell behind `src/` (`scripts/check-lib.mjs`, run as `pretest`).
 The live step applies the same rule: at least one real pass is required (an
 all-skipped file exits 0), and **any** skip in the live summary is a `2` as
 well, so a partially-skipped real-host run cannot record the overlay.

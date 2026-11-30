@@ -34,14 +34,15 @@ import {
   createHarness, POLICY, remoteCwd, HOST_ID, placeholder, absolutePlaceholder,
   type Harness,
 } from './helpers/remote-fs-harness.ts'
+import { dshPackageRoot } from './helpers/official-anchor.ts'
 
 // ---------------------------------------------------------------------------
 // Load the real official packages from the global DSH installation.
 // ---------------------------------------------------------------------------
-const ANCHOR = path.resolve(
-  path.dirname(process.execPath),
-  '../lib/node_modules/@deepseek-ai/dsh/package.json',
-)
+// The DSH root comes from the shared anchor, not from `process.execPath`: a
+// CI interpreter lives in `$RUNNER_TOOL_CACHE`, where the global-install layout
+// this file used to assume does not exist and all twelve tests would skip.
+const DSH_ROOT = dshPackageRoot()
 
 interface OfficialModules {
   cordis: any
@@ -61,7 +62,7 @@ interface OfficialModules {
 
 let official: OfficialModules | undefined
 try {
-  const require = createRequire(ANCHOR)
+  const require = createRequire(`${DSH_ROOT}/package.json`)
   // `require.resolve` throws synchronously for an absent package, and a
   // `.catch()` on the following `import()` cannot see that throw. Wrapping it
   // inside the promise is what lets an optional package be genuinely optional:
@@ -92,15 +93,38 @@ try {
 
 /**
  * CI must not turn a missing official install into a green run. Set
- * `DSH_REQUIRE_OFFICIAL_TOOLS=1` to make the whole suite fail loudly instead of
- * skipping; local development keeps the graceful skip.
+ * `DSH_REQUIRE_OFFICIAL_TOOLS=1` to make the whole suite fail with ONE named
+ * diagnostic instead of skipping; local development keeps the graceful skip.
+ *
+ * Without the variable a missing install yields twelve skips, and `node --test`
+ * exits 0 for a skipped test — which is the failure mode this file exists to
+ * prevent. With it, every test body would otherwise die on
+ * `official.cordis` and report twelve unrelated `TypeError`s that name neither
+ * the cause nor the fix, so the body throws this instead.
  */
 const REQUIRE_OFFICIAL = process.env.DSH_REQUIRE_OFFICIAL_TOOLS === '1'
-const SKIP: false | string = official
+
+/** The reason this file cannot run here, or `undefined` when it can. */
+const MISSING = official
+  ? undefined
+  : 'official DSH tool packages could not be loaded from the global install'
+
+/** A diagnostic that names the cause and the fix, instead of a `TypeError`. */
+const UNAVAILABLE = `${MISSING ?? 'official DSH tool packages are unavailable'}.
+Set \`DSH_REQUIRE_OFFICIAL_TOOLS=1\` only on a machine that has them: install dsh,
+or run this suite from a checkout whose devDependencies are installed.`
+
+const SKIP: false | string = MISSING === undefined
   ? false
   : REQUIRE_OFFICIAL
-    ? false
-    : 'official DSH 0.2.2 tool packages could not be loaded from the global install'
+    ? false // run the body, so REQUIRE mode yields one clear failure per test
+    : MISSING
+
+/** Every body starts here: a required run fails with the reason, not a TypeError. */
+function requireOfficial(): OfficialModules {
+  if (official === undefined) throw new Error(UNAVAILABLE)
+  return official
+}
 
 const SYS_CONFIG = { includeHarnessIdentity: false, includeRuntimeContext: false, personaPrefix: '', personaSuffix: '' }
 // Only `apply_patch` is needed; disabling read/write/edit keeps the composition small.
@@ -181,7 +205,7 @@ function alignFsErrors(h: Harness, FsErrorCtor: any): void {
 }
 
 async function boot(opts: { official?: boolean } = {}): Promise<Host> {
-  const o = official!
+  const o = requireOfficial()
   const ctx = new o.cordis.Context()
   // DSH 0.2.3 chain: ToolRuntime injects `systemPrompt`, which injects
   // `sessionProjections`. Providing the stub only after mounting them leaves
@@ -273,7 +297,9 @@ async function boot(opts: { official?: boolean } = {}): Promise<Host> {
 }
 
 test('the real official DSH 0.2.2 tool packages are loadable', { skip: SKIP }, () => {
-  assert.ok(official, 'official packages missing; set DSH_REQUIRE_OFFICIAL_TOOLS=1 to fail in CI')
+  // Throws UNAVAILABLE, so a required run names the cause and the fix instead of
+  // reporting a bare assertion.
+  requireOfficial()
 })
 
 // ---------------------------------------------------------------------------
@@ -374,7 +400,7 @@ test('apply_patch preflight refusal writes nothing to the remote host', { skip: 
 test('apply_patch reports an uncertain commit as unknown when the fs classes align', { skip: SKIP }, async () => {
   const host = await boot()
   try {
-    alignFsErrors(host.h, official!.fsCore.FsError)
+    alignFsErrors(host.h, requireOfficial().fsCore.FsError)
     const agent = await host.addAgent('session-1', remoteCwd)
     await host.created(agent)
     host.h.setFile('/srv/app/keep.ts', 'alpha\nbeta\n')
@@ -611,7 +637,7 @@ test('a placeholder path is passed through and a local session uses the official
 //     guard the plugin registers on `tools.guard`.
 // ---------------------------------------------------------------------------
 test('a bare remote path is refused by the guard when no editor shadow is mounted', { skip: SKIP }, async () => {
-  const o = official!
+  const o = requireOfficial()
   const ctx = new o.cordis.Context()
   ctx.provide('sessionProjections', { register: () => () => undefined, get: () => undefined })
   await ctx.plugin(o.sysp.SystemPrompt, SYS_CONFIG)

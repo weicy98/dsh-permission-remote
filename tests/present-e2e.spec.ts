@@ -14,6 +14,7 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import path, { posix } from 'node:path'
 import test from 'node:test'
+import { loadOfficial } from './helpers/official-anchor.ts'
 
 import { FsTargetKey } from '@deepseek-ai/dsh-fs'
 
@@ -469,9 +470,7 @@ async function loadOfficialPresent(): Promise<any | undefined> {
   try {
     const { createRequire } = await import('node:module')
     const { pathToFileURL } = await import('node:url')
-    const anchor = path.resolve(path.dirname(process.execPath), '../lib/node_modules/@deepseek-ai/dsh/package.json')
-    const require = createRequire(anchor)
-    return await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-tool-present')).href)
+    return await loadOfficial('@deepseek-ai/dsh-tool-present')
   } catch {
     return undefined
   }

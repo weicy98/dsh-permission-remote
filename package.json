@@ -53,15 +53,18 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-transform-types --test tests/*.spec.ts",
-    "test:ci": "DSH_REQUIRE_OFFICIAL_TOOLS=1 node --experimental-transform-types --test tests/*.spec.ts",
-    "test:ptc": "node --experimental-transform-types --test tests/ptc-*.spec.ts",
+    "check:lib": "node scripts/check-lib.mjs",
+    "pretest": "node scripts/check-lib.mjs",
+    "test": "node scripts/test-gate.mjs",
+    "test:ci": "node scripts/test-gate.mjs --require-official",
+    "test:raw": "node --experimental-transform-types --test tests/*.spec.ts",
+    "test:ptc": "node scripts/test-gate.mjs tests/ptc-*.spec.ts",
     "e2e:ptc": "node --experimental-transform-types --test tests/ptc-live.e2e.ts",
     "check:upstream": "node --experimental-transform-types scripts/check-upstream.mjs --check",
     "adapt:upstream": "node --experimental-transform-types scripts/check-upstream.mjs --adapt",
     "upgrade:ptc": "node --experimental-transform-types scripts/upgrade.mjs",
     "upgrade:ptc:live": "node --experimental-transform-types scripts/upgrade.mjs --live --write",
-    "smoke:terminal": "node --experimental-transform-types --test tests/upstream-terminal-contract.spec.ts tests/sidebar-terminal.spec.ts tests/terminal-open-bridge.spec.ts",
+    "smoke:terminal": "node scripts/test-gate.mjs tests/upstream-terminal-contract.spec.ts tests/sidebar-terminal.spec.ts tests/terminal-open-bridge.spec.ts",
     "typecheck:host": "node --experimental-transform-types scripts/typecheck-host.mjs"
   },
   "dependencies": {

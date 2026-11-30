@@ -20,7 +20,10 @@
 import { spawnSync } from 'node:child_process'
 import { assertSandboxProfilesLoad } from '../src/profile-contract.ts'
 import { clearOverlayManifest, locateUpstreamWorker, manifestEntryFor, overlayManifestPath, readOverlayManifest, readWorkerManifest, sameWorkerContract, writeOverlayManifest } from '../src/upstream-worker.ts'
-import { applyDshRoot, exitAfterFlush, isEntryPoint, isInstalledPackage, probeFailures, renderFailureGuide, UPGRADE_FLAGS, unknownFlagLines, unknownFlags, withDshRoot } from './cli-common.mjs'
+import { applyDshRoot, exitAfterFlush, isEntryPoint, isInstalledPackage, probeFailures, renderFailureGuide, testCounts, UPGRADE_FLAGS, unknownFlagLines, unknownFlags, withDshRoot } from './cli-common.mjs'
+
+// Kept as a re-export: tests and callers import it from here.
+export { testCounts }
 
 export { isInstalledPackage }
 
@@ -33,30 +36,6 @@ export { isInstalledPackage }
  * @property {(command: string, args: string[], env?: NodeJS.ProcessEnv) => {status: number | null, stdout: string, stderr: string, error?: string}} [execute]
  */
 
-/**
- * Parse the `node --test` summary block.
- *
- * The block is the LAST run of lines that starts with a `tests N` line. Taking
- * the first match let an earlier line shaped like `  tests 3` win, which turns
- * a failing run into a passing-looking count and defeats the zero-test guard.
- */
-export function testCounts(text) {
-  const lines = String(text).split(/\r?\n/u)
-  let start = -1
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    if (/^\s*\S*\s*tests\s+\d+/u.test(lines[index])) {
-      start = index
-      break
-    }
-  }
-  if (start === -1) return undefined
-  const block = lines.slice(start).join('\n')
-  const read = name => {
-    const match = new RegExp(`(?:^|\\n)\\s*[^\\w\\s]*\\s*${name}\\s+(\\d+)`, 'u').exec(block)
-    return match === null ? undefined : Number(match[1])
-  }
-  return { tests: read('tests'), pass: read('pass'), fail: read('fail'), skipped: read('skipped') }
-}
 
 /** The suite prints a few tens of KB; the ceiling only has to survive a bad day. */
 const MAX_BUFFER = 64 * 1024 * 1024

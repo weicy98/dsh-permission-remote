@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { PACKAGED_RANK, registerUpstreamSkill } from '../src/skills.ts'
 import { run } from '../scripts/check-upstream.mjs'
 import { resolveFromDshInstall } from './helpers/dsh-install.ts'
+import { resolvePackageJson } from '../src/upstream-worker.ts'
 
 /**
  * The packaged runbook is the only upgrade instructions an installed plugin
@@ -245,7 +246,14 @@ test('drift advice splits between an installed package and a source checkout', a
     mkdirSync(dshRoot, { recursive: true })
     writeFileSync(join(dshRoot, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2' }))
     for (const name of packages) {
-      const from = join(root, 'node_modules', '@deepseek-ai', name)
+      // Resolve through the real install instead of assuming a layout: a global
+      // install nests these under `dsh/node_modules`, a hoisted/local one
+      // flattens them beside `dsh`. Both are supported installs.
+      // Start from the DSH root itself; `allowedRoot` is its parent
+      // (`node_modules/@deepseek-ai`), which bounds a nested OR hoisted copy.
+      const located = resolvePackageJson(`@deepseek-ai/${name}/package.json`, root, dirname(root))
+      if (located === undefined) throw new Error(`test fixture cannot locate @deepseek-ai/${name} under ${root}`)
+      const from = dirname(located)
       const to = join(dshRoot, 'node_modules', '@deepseek-ai', name)
       cpSync(join(from, 'package.json'), join(to, 'package.json') as never)
       cpSync(join(from, 'lib'), join(to, 'lib'), { recursive: true })

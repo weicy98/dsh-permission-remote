@@ -110,3 +110,38 @@ test('a missing package is not drift: a composition may not mount present at all
     fixture.dispose()
   }
 })
+
+/**
+ * A hoisted install puts every official package beside `dsh` in
+ * `node_modules/@deepseek-ai/` instead of nesting it under `dsh/node_modules`.
+ * Reading only the nested path made the probe report `installed: false`, which
+ * callers treat as "present is not mounted — nothing to verify": the contract
+ * silently stopped being checked on that layout. A local `npm i` produces it.
+ */
+test('a hoisted install is found, not reported as absent', () => {
+  // The real shape of a flattened install: `dshRoot` is
+  // `<dir>/node_modules/@deepseek-ai/dsh`, and its official siblings sit at
+  // `<dir>/node_modules/@deepseek-ai/<name>` — NOT under `dshRoot/node_modules`,
+  // which is the nested (global-install) layout the fixture above models.
+  const base = mkdtempSync(join(tmpdir(), 'dsh-present-flat-'))
+  const scope = join(base, 'node_modules', '@deepseek-ai')
+  const root = join(scope, 'dsh')
+  try {
+    mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.0.0' }))
+    const pkg = join(scope, 'dsh-tool-present')
+    mkdirSync(join(pkg, 'lib'), { recursive: true })
+    writeFileSync(join(pkg, 'lib', 'index.js'), WITH_OPTIONS_BINDING)
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh-tool-present',
+      version: '0.0.0',
+      exports: { '.': './lib/index.js', './package.json': './package.json' },
+    }))
+    const probe = probePresentContract(root)
+    assert.equal(probe.installed, true, 'a hoisted dsh-tool-present must be read, not skipped')
+    assert.deepEqual(probe.failures, [])
+    assert.equal(probe.lstatWithCwd, true)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

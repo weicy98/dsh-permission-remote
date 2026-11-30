@@ -12,15 +12,12 @@ import { installRemoteWorld } from '../src/remote-world.ts'
 import { installRemoteShell } from '../src/remote-shell.ts'
 import { mapRemoteToLocal } from '../src/router.ts'
 import { LocalTransport } from './helpers/local-ptc.ts'
+import { loadOfficial } from './helpers/official-anchor.ts'
 
 const require = createRequire(import.meta.url)
-const ANCHOR = join(dirname(process.execPath), '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
-let bashModule: any
-try {
-  bashModule = await import(pathToFileURL(createRequire(ANCHOR).resolve('@deepseek-ai/dsh-bash-sandbox')).href)
-} catch {
-  bashModule = undefined
-}
+// Resolved through the shared anchor: `process.execPath` only has the global
+// install layout, which a CI runner does not.
+const bashModule: any = await loadOfficial('@deepseek-ai/dsh-bash-sandbox')
 const SKIP = bashModule === undefined ? 'official bash package is not available' : false
 
 function statusFor(root: string): RunnerStatus {

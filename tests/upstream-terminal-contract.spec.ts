@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { locateDshRoot } from '../src/upstream-worker.ts'
 import { probeTerminalContract, VERIFIED_TERMINAL_DSH_VERSIONS } from '../src/upstream-terminal.ts'
@@ -203,4 +203,43 @@ test('a slim install without the terminal controller is still skipped', () => {
     assert.deepEqual(probe.failures, [])
     assert.ok(probe.rows.some(([name, value]) => name === 'terminal contract' && value.includes('skipped')))
   })
+})
+
+/**
+ * A flattened install places every official package beside `dsh` in
+ * `node_modules/@deepseek-ai/`, not under `dsh/node_modules`. Reading only the
+ * nested path made every row read `(not found)`, and because an unreadable
+ * controller takes the `skipped` early return, the whole terminal contract
+ * silently stopped being verified — the caller saw "nothing to check".
+ */
+test('a hoisted install is verified, not silently skipped', () => {
+  const files = contractFiles('0.2.2-rc.2')
+  const base = mkdtempSync(join(tmpdir(), 'dsh-terminal-flat-'))
+  // The same relative layout the fixture uses, but one level up: `dsh` and its
+  // official siblings are all children of `@deepseek-ai/`.
+  const scope = join(base, 'node_modules', '@deepseek-ai')
+  const root = join(scope, 'dsh')
+  try {
+    mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2' }))
+    for (const [relative, source] of Object.entries(files)) {
+      const target = join(scope, relative.replace(/^node_modules\/@deepseek-ai\//u, ''))
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, source)
+      // The resolver needs a manifest to locate the package through its exports.
+      const manifest = join(dirname(target), '..', 'package.json')
+      writeFileSync(manifest, JSON.stringify({
+        name: `@deepseek-ai/${dirname(target).split('/').pop()}`,
+        version: '0.0.0',
+        exports: { '.': './lib/index.js', './package.json': './package.json' },
+      }))
+    }
+    const probe = probeTerminalContract(root, '0.2.2-rc.2')
+    const spawn = probe.rows.find(([name]) => name === 'terminal.spawn params')
+    assert.equal(spawn?.[1], '5', `a hoisted install must yield spawn=5, got ${JSON.stringify(spawn)}`)
+    assert.doesNotMatch(JSON.stringify(probe.rows), /skipped/u, 'a hoisted install must not take the skipped path')
+    assert.deepEqual(probe.failures, [])
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
 })

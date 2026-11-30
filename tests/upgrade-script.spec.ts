@@ -273,7 +273,9 @@ test('a stray tests line before the real summary cannot fake a non-zero count', 
 })
 
 test('each script declaration matches the real module exports', async () => {
-  for (const name of ['upgrade', 'check-upstream', 'upstream-map', 'cli-common']) {
+  // `test-gate` joins the list because it is imported by a test and by nothing
+  // else — exactly the file whose declaration falls out of sync unnoticed.
+  for (const name of ['upgrade', 'check-upstream', 'upstream-map', 'cli-common', 'test-gate']) {
     const mod = await import(`../scripts/${name}.mjs`) as Record<string, unknown>
     const dts = readFileSync(new URL(`../scripts/${name}.d.mts`, import.meta.url), 'utf8')
     for (const exported of Object.keys(mod)) {

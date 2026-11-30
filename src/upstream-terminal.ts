@@ -22,6 +22,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { locateOfficialFile } from './upstream-worker.ts'
 
 /**
  * DSH versions whose terminal API this plugin is verified against.
@@ -36,7 +37,8 @@ export interface TerminalContractProbe {
   readonly rows: Array<readonly [string, string]>
 }
 
-function readOptional(path: string): string | undefined {
+function readOptional(path: string | undefined): string | undefined {
+  if (path === undefined) return undefined
   try {
     return readFileSync(path, 'utf8')
   } catch {
@@ -78,10 +80,18 @@ function classBlock(source: string, name: string): string | undefined {
 /**
  * Probe the installed terminal packages under `dshRoot`.
  *
- * `dshRoot` is the `@deepseek-ai/dsh` package root, whose sibling
- * `node_modules/@deepseek-ai/*` directories hold the services this plugin
- * wraps. The plugin supports both 4-parameter (rc.1) and 5-parameter (rc.2)
- * `spawn`; any other shape is drift.
+ * `dshRoot` is the `@deepseek-ai/dsh` package root, which holds the services this
+ * plugin wraps. Where those live depends on how DSH was installed: a global
+ * `npm i -g` nests them under `<dshRoot>/node_modules/@deepseek-ai/`, while a
+ * hoisted local install flattens them beside `dsh` in `node_modules/@deepseek-ai/`.
+ * Both are supported installs, so the probe locates each package through Node's
+ * own resolution instead of assuming one layout — assuming the nested one made
+ * every row read `(not found)` on a flattened install, which reported the whole
+ * terminal contract as missing and (worse) took the `skipped` early return that
+ * callers treat as "nothing to verify".
+ *
+ * The plugin supports both 4-parameter (rc.1) and 5-parameter (rc.2) `spawn`;
+ * any other shape is drift.
  *
  * A slimmed test/CI install without the terminal controller has no seam to
  * verify and is skipped. Once the controller is present, the install is a real
@@ -90,7 +100,7 @@ function classBlock(source: string, name: string): string | undefined {
 export function probeTerminalContract(dshRoot: string, version: string): TerminalContractProbe {
   const failures: string[] = []
   const rows: Array<readonly [string, string]> = []
-  const pkg = (name: string): string => join(dshRoot, 'node_modules', '@deepseek-ai', name, 'lib', 'index.js')
+  const pkg = (name: string): string => locateOfficialFile(dshRoot, name, join('lib', 'index.js'))
 
   const controller = readOptional(pkg('dsh-api-terminal-controller'))
   if (controller === undefined) {

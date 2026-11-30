@@ -5,3 +5,7 @@ node_modules/
 .npmcache/
 .DS_Store
 coverage/
+# Scratch trees built by tests/test-harness-guards.spec.ts (kept inside the repo
+# so the copy resolves node_modules); removed in a finally block, ignored in case
+# a run is killed mid-test.
+.check-lib-*/
