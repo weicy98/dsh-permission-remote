@@ -2606,7 +2606,10 @@ function installShadows(ctx: HostContext, core: Core, agent: AgentLike, unregist
   const disposers: Array<() => void> = []
   let disposeDynamic = (): void => {}
   try {
-    const plans = planShadows(name => agent.ctx.tools.get(name, agent))
+    // A composition that mounts no root registry has no visible tools, which
+    // is exactly the "preset publishes nothing" case `planShadows` already
+    // handles; the read must not throw out of the shadow install.
+    const plans = planShadows(name => lookupTool(agent.ctx.tools, name, agent) as { execute: (args: unknown, exec: unknown) => Promise<unknown> } | undefined)
     disposers.push(installRemoteApprovalDetail(agent.ctx, core))
     const hasOfficialBash = plans.some(plan => plan.name === 'bash' && plan.official !== undefined)
     const editorShadowReady = plans.some(plan => plan.name === 'str_replace_editor' && plan.official !== undefined)
@@ -2909,7 +2912,7 @@ function installRemoteShellSurface(
         const at = context?.scope ?? agent
         const visible = (name: string): boolean => {
           try {
-            return agent.ctx.tools.get(name, at) !== undefined
+            return lookupTool(agent.ctx.tools, name, at) !== undefined
           } catch {
             return false
           }
@@ -3060,7 +3063,7 @@ const RUN_CODE_TOOL = 'run_code'
 function isPtcSurfaceTool(tools: HostContext['tools'], agent: object, name: string): boolean {
   // `run_code` is reserved by the tool registry and cannot be shadowed or renamed.
   if (name === RUN_CODE_TOOL) return true
-  const definition = tools.get(name, agent) as { parameters?: { required?: unknown } } | undefined
+  const definition = lookupTool(tools, name, agent) as { parameters?: { required?: unknown } } | undefined
   const required = definition?.parameters?.required
   return Array.isArray(required) && required.includes('script') && required.includes('meta')
 }
@@ -3115,10 +3118,41 @@ function effectiveCwd(ctx: HostContext, exec: ToolExec, fallback: string | undef
 }
 
 function capturedSchema(tools: HostContext['tools'], toolName: string, agent: object): object {
-  const official = tools.get(toolName, agent)
+  const official = lookupTool(tools, toolName, agent)
   if (official === undefined) return fallbackSchema(toolName)
   const { execute: _execute, ...rest } = official as object & { execute?: unknown }
   return rest
+}
+
+/**
+ * Read one tool definition from the scope's selected root registry.
+ *
+ * DSH 0.2.3 replaced the executor with a root tool registry: `ctx.tools.get()`
+ * now throws `TOOL_REGISTRY_UNAVAILABLE` when the composition mounted no root
+ * (in the shipped composition the native or PTC registry row is that root).
+ * Only that one error is swallowed here, and it is swallowed deliberately —
+ * every caller either runs where a missing tool is already legal (a preset
+ * without `apply_patch`) or asserts the registry first — so an unrelated throw
+ * still reaches the caller instead of being reported as "no such tool".
+ */
+function lookupTool(
+  tools: HostContext['tools'],
+  toolName: string,
+  scope: object,
+): { execute?: (args: unknown, exec: unknown) => Promise<unknown>, [key: string]: unknown } | undefined {
+  try {
+    return tools.get(toolName, scope) as { execute?: (args: unknown, exec: unknown) => Promise<unknown>, [key: string]: unknown } | undefined
+  } catch (error) {
+    if (isRegistryUnavailable(error)) return undefined
+    throw error
+  }
+}
+
+/** Whether a read failed because the composition mounted no root tool registry. */
+function isRegistryUnavailable(error: unknown): boolean {
+  return typeof error === 'object' && error !== null
+    && ((error as { code?: unknown }).code === 'TOOL_REGISTRY_UNAVAILABLE'
+      || (error as { code?: unknown }).code === 'TOOL_EXECUTOR_UNAVAILABLE')
 }
 
 const DEFAULT_WORKING_DIRECTORY_SCHEMA = {

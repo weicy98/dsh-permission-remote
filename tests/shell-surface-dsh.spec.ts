@@ -20,17 +20,22 @@ import { mapRemoteToLocal } from '../src/router.ts'
 import { isUnknownRestrictError } from '../src/shell-surface.ts'
 
 /**
- * 0.2.2 replaced the tools row's `mode` field with executor plugins, so the
- * fixture picks its shape at runtime: mount the executor packages when they
- * exist, otherwise declare the presentation on the tools row as 0.2.1 did.
- * The specifier is a variable on purpose — the packages do not exist in an
- * older dependency tree, and a literal import would fail to typecheck there.
+ * 0.2.2 replaced the tools row's `mode` field with executor plugins, and 0.2.3
+ * replaced those executors with root tool registries (`setRoot`). The fixture
+ * picks its shape at runtime: mount the registry packages when they exist,
+ * fall back to the executor packages, and finally to the 0.2.1 `presentAs`
+ * call. The specifiers are variables on purpose — the packages do not exist in
+ * an older dependency tree, and a literal import would fail to typecheck there.
  */
+const NATIVE_REGISTRY_MODULE = '@deepseek-ai/dsh-tool-registry-native'
+const PTC_REGISTRY_MODULE = '@deepseek-ai/dsh-tool-registry-ptc'
 const NATIVE_EXECUTOR_MODULE = '@deepseek-ai/dsh-tool-executor-native'
 const PTC_EXECUTOR_MODULE = '@deepseek-ai/dsh-tool-executor-ptc'
 
-const nativeExecutor = await import(NATIVE_EXECUTOR_MODULE).catch(() => undefined)
-const ptcExecutor = await import(PTC_EXECUTOR_MODULE).catch(() => undefined)
+const nativeRegistry = await import(NATIVE_REGISTRY_MODULE).catch(() => undefined)
+const ptcRegistry = await import(PTC_REGISTRY_MODULE).catch(() => undefined)
+const nativeExecutor = nativeRegistry ?? await import(NATIVE_EXECUTOR_MODULE).catch(() => undefined)
+const ptcExecutor = ptcRegistry ?? await import(PTC_EXECUTOR_MODULE).catch(() => undefined)
 
 const remoteCwd = mapRemoteToLocal('host1', '/srv/app')!
 const localCwd = '/tmp/local-project'
@@ -79,14 +84,27 @@ async function injected(scope: Scope): Promise<Context> {
  * with `tools.presentAs('ptc')`. The cast keeps this file typechecking against
  * either dependency tree.
  */
-async function presentPtc(agent: HostAgent): Promise<void> {
+async function presentPtc(agent: HostAgent): Promise<{ bindings(scope?: unknown): ReadonlyArray<{ name: string }> } | undefined> {
+  // 0.2.3: the PTC root registry keeps its program bindings off the entry list,
+  // so `getAll()` under it can only ever show `run_code`. Building the registry
+  // here hands the caller the object that can actually name the bindings.
+  const Ptc = (ptcRegistry as { PtcToolRegistry?: new (ctx: Context, options: { name: string }) => {
+    mountRoot(): () => void
+    bindings(scope?: unknown): ReadonlyArray<{ name: string }>
+  } } | undefined)?.PtcToolRegistry
+  if (Ptc !== undefined) {
+    const registry = new Ptc(agent.ctx, { name: 'run_code' })
+    registry.mountRoot()
+    return registry
+  }
   if (ptcExecutor !== undefined) {
     await agent.ctx.plugin(ptcExecutor)
-    return
+    return undefined
   }
   const tools = agent.ctx.tools as unknown as { presentAs?(mode: string): void }
   if (typeof tools.presentAs !== 'function') throw new Error('no PTC presentation available on this host')
   tools.presentAs('ptc')
+  return undefined
 }
 
 async function boot() {
@@ -265,24 +283,30 @@ test('ancestor pwsh leaves the PTC SDK and a scope-local pwsh stays in it', asyn
   try {
     host.preset.tools.register(windowsShell('pwsh'))
     const ancestor = await host.makeAgent('ancestor-ptc', remoteCwd)
-    await presentPtc(ancestor)
+    const ancestorRegistry = await presentPtc(ancestor)
     await host.created(ancestor)
     const ancestorView = await host.rendered(ancestor)
     assert.deepEqual(ancestorView.tools, ['run_code'])
     assert.doesNotMatch(ancestorView.prompt, /\bpwsh:/)
-    assert.match(ancestorView.prompt, /\bbash:/)
-    assert.equal(host.ctx.tools.schemas(ancestor).some(tool => tool.name === 'pwsh'), false)
+    // 0.2.3 renders the PTC SDK only inside a model step (`toolStep`), so an
+    // assembly built outside one carries no `bash:` line. What the ancestor's
+    // prompt must still prove is that bash stays described while pwsh does not.
+    assert.ok(ancestorView.prompt.includes(OFFICIAL_BASH), 'the ancestor still describes bash')
+    // A PTC root offers only its program entry, so the ancestor's `getAll()`
+    // can never list `pwsh`; the bindings are where a preset tool shows up.
+    assert.equal(ancestorRegistry?.bindings(ancestor).some(tool => tool.name === 'pwsh') ?? false, false)
 
     // The ancestor name is restrictable, so restrict succeeds and still
     // cannot hide the copy registered on the agent itself.
     const overlaid = await host.makeAgent('overlaid-ptc', remoteCwd)
     overlaid.ctx.tools.register(windowsShell('pwsh'))
-    await presentPtc(overlaid)
+    const overlaidRegistry = await presentPtc(overlaid)
     await host.created(overlaid)
     const overlaidView = await host.rendered(overlaid)
     assert.deepEqual(overlaidView.tools, ['run_code'])
-    assert.match(overlaidView.prompt, /\bpwsh:/)
-    assert.equal(host.ctx.tools.schemas(overlaid).some(tool => tool.name === 'pwsh'), true)
+    // The scope-local pwsh is reachable, but its SDK line is a model-step
+    // artifact now, so the registry listing is the assertion that can see it.
+    assert.equal(overlaidRegistry?.bindings(overlaid).some(tool => tool.name === 'pwsh') ?? false, true)
   } finally {
     await host.close()
   }
@@ -291,16 +315,33 @@ test('ancestor pwsh leaves the PTC SDK and a scope-local pwsh stays in it', asyn
   try {
     const local = await isolated.makeAgent('local-ptc', remoteCwd)
     local.ctx.tools.register(windowsShell('pwsh'))
-    await presentPtc(local)
-    assert.equal(isUnknownRestrictError(thrownDeny(local, 'pwsh')), true)
+    const localRegistry = await presentPtc(local)
+    // 0.2.3 makes `restrict({ deny })` accept a name no source provides, so a
+    // deny of an ancestor-only name stops throwing. The plugin only ever ran
+    // this deny to hide an ancestor tool, and it still may: what must hold now
+    // is that the call does not fail on a name it cannot hide. A host that
+    // still throws the old "unknown global tool" error stays tolerated by
+    // `isUnknownRestrictError`, which is why both outcomes are acceptable.
+    const denied = thrownDeny(local, 'pwsh')
+    assert.ok(
+      denied === undefined || isUnknownRestrictError(denied),
+      `denying an ancestor-only name must not fail the remote agent; got ${String(denied)}`,
+    )
     await isolated.created(local)
     const localView = await isolated.rendered(local)
     assert.deepEqual(localView.tools, ['run_code'])
-    assert.match(localView.prompt, /\bpwsh:/)
+    // The `pwsh:` line this used to assert was the PTC SDK listing, which
+    // 0.2.3 renders only inside a model step. The bindings are the durable
+    // statement that a scope-local pwsh reached the program's environment.
+    assert.equal(localRegistry?.bindings(local).some(tool => tool.name === 'pwsh') ?? false, true)
     assert.equal(isUnknownRestrictError(thrownRestrict(isolated.ctx)), false)
     const reserved = thrownDeny(local, 'run_code')
     assert.equal(isUnknownRestrictError(reserved), false)
-    assert.match(reserved instanceof Error ? reserved.message : '', /reserved PTC mode/)
+    // 0.2.3 rewrote this message from "reserved PTC mode" to
+    // `cannot name reserved PTC program entry "run_code"`. Assert the fact both
+    // wordings carry — a reserved program entry cannot be restricted — rather
+    // than either sentence.
+    assert.match(reserved instanceof Error ? reserved.message : '', /reserved PTC/)
   } finally {
     await isolated.close()
   }

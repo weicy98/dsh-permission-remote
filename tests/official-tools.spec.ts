@@ -51,13 +51,14 @@ interface OfficialModules {
   fsMod: any
   editorMod: any
   fsCore: any
+  registry: any
 }
 
 let official: OfficialModules | undefined
 try {
   const require = createRequire(ANCHOR)
   const url = (m: string): string => pathToFileURL(require.resolve(m)).href
-  const [cordis, tools, sysp, scope, fsMod, editorMod, fsCore] = await Promise.all([
+  const [cordis, tools, sysp, scope, fsMod, editorMod, fsCore, registry] = await Promise.all([
     import(url('@deepseek-ai/cordis')).catch(() => undefined),
     import(url('@deepseek-ai/dsh-tools')).catch(() => undefined),
     import(url('@deepseek-ai/dsh-system-prompt')).catch(() => undefined),
@@ -65,9 +66,10 @@ try {
     import(url('@deepseek-ai/dsh-tool-fs')).catch(() => undefined),
     import(url('@deepseek-ai/dsh-tool-str-replace-editor')).catch(() => undefined),
     import(url('@deepseek-ai/dsh-fs')).catch(() => undefined),
+    import(url('@deepseek-ai/dsh-tool-registry-native')).catch(() => undefined),
   ])
-  if (cordis && tools && sysp && scope && fsMod && editorMod && fsCore) {
-    official = { cordis, tools, sysp, scope, fsMod, editorMod, fsCore }
+  if (cordis && tools && sysp && scope && fsMod && editorMod && fsCore && registry) {
+    official = { cordis, tools, sysp, scope, fsMod, editorMod, fsCore, registry }
   }
 } catch {
   official = undefined
@@ -170,9 +172,15 @@ async function boot(opts: { official?: boolean } = {}): Promise<Host> {
   // `sessionProjections`. Providing the stub only after mounting them leaves
   // both plugins inactive and the agent scope never starts, so `addAgent`
   // fails with "agent scope did not start" even though the plugin is fine.
-  ctx.provide('sessionProjections', { register: () => () => undefined, get: () => undefined })
+ ctx.provide('sessionProjections', { register: () => () => undefined, get: () => undefined })
   await ctx.plugin(o.sysp.SystemPrompt, SYS_CONFIG)
   await ctx.plugin(o.tools.ToolRuntime)
+  // DSH 0.2.3 made the executor a root tool registry: `ctx.tools.get()` reads
+  // the root the scope selected and throws TOOL_REGISTRY_UNAVAILABLE when no
+  // root is mounted. Mounting the native root is what the real composition
+  // does (dsh-base `tool-registry-native`), so the harness must do it too or
+  // the plugin's shadow install reads a registry that does not exist.
+  await ctx.plugin(o.registry)
 
   const h = createHarness()
   const cwdOf = (x: any): string => x?.session?.header?.cwd ?? x?.header?.cwd ?? remoteCwd
