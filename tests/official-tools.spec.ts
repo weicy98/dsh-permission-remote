@@ -51,25 +51,40 @@ interface OfficialModules {
   fsMod: any
   editorMod: any
   fsCore: any
+  /**
+   * The root tool registry this DSH mounts: a `tool-registry-*` package from
+   * 0.2.3 on, or the `tool-executor-*` package 0.2.2 used. Absent only on a
+   * 0.2.2 install without the executor, where the suite keeps the old shape.
+   */
   registry: any
 }
 
 let official: OfficialModules | undefined
 try {
   const require = createRequire(ANCHOR)
+  // `require.resolve` throws synchronously for an absent package, and a
+  // `.catch()` on the following `import()` cannot see that throw. Wrapping it
+  // inside the promise is what lets an optional package be genuinely optional:
+  // the 0.2.2/0.2.3 pair below are mutually exclusive names for one service.
   const url = (m: string): string => pathToFileURL(require.resolve(m)).href
-  const [cordis, tools, sysp, scope, fsMod, editorMod, fsCore, registry] = await Promise.all([
-    import(url('@deepseek-ai/cordis')).catch(() => undefined),
-    import(url('@deepseek-ai/dsh-tools')).catch(() => undefined),
-    import(url('@deepseek-ai/dsh-system-prompt')).catch(() => undefined),
-    import(url('@deepseek-ai/dsh-scope')).catch(() => undefined),
-    import(url('@deepseek-ai/dsh-tool-fs')).catch(() => undefined),
-    import(url('@deepseek-ai/dsh-tool-str-replace-editor')).catch(() => undefined),
-    import(url('@deepseek-ai/dsh-fs')).catch(() => undefined),
-    import(url('@deepseek-ai/dsh-tool-registry-native')).catch(() => undefined),
+  const optional = (m: string): Promise<any> => Promise.resolve().then(() => import(url(m))).catch(() => undefined)
+  const [cordis, tools, sysp, scope, fsMod, editorMod, fsCore, registry, executor] = await Promise.all([
+    optional('@deepseek-ai/cordis'),
+    optional('@deepseek-ai/dsh-tools'),
+    optional('@deepseek-ai/dsh-system-prompt'),
+    optional('@deepseek-ai/dsh-scope'),
+    optional('@deepseek-ai/dsh-tool-fs'),
+    optional('@deepseek-ai/dsh-tool-str-replace-editor'),
+    optional('@deepseek-ai/dsh-fs'),
+    optional('@deepseek-ai/dsh-tool-registry-native'),
+    optional('@deepseek-ai/dsh-tool-executor-native'),
   ])
-  if (cordis && tools && sysp && scope && fsMod && editorMod && fsCore && registry) {
-    official = { cordis, tools, sysp, scope, fsMod, editorMod, fsCore, registry }
+  // `engines.dsh` still admits 0.2.2, where the root is an executor package and
+  // no registry package exists. Requiring the 0.2.3 name here would skip this
+  // whole suite on a supported host instead of running it.
+  const root = registry ?? executor
+  if (cordis && tools && sysp && scope && fsMod && editorMod && fsCore && root) {
+    official = { cordis, tools, sysp, scope, fsMod, editorMod, fsCore, registry: root }
   }
 } catch {
   official = undefined
@@ -172,14 +187,15 @@ async function boot(opts: { official?: boolean } = {}): Promise<Host> {
   // `sessionProjections`. Providing the stub only after mounting them leaves
   // both plugins inactive and the agent scope never starts, so `addAgent`
   // fails with "agent scope did not start" even though the plugin is fine.
- ctx.provide('sessionProjections', { register: () => () => undefined, get: () => undefined })
+  ctx.provide('sessionProjections', { register: () => () => undefined, get: () => undefined })
   await ctx.plugin(o.sysp.SystemPrompt, SYS_CONFIG)
   await ctx.plugin(o.tools.ToolRuntime)
   // DSH 0.2.3 made the executor a root tool registry: `ctx.tools.get()` reads
   // the root the scope selected and throws TOOL_REGISTRY_UNAVAILABLE when no
   // root is mounted. Mounting the native root is what the real composition
   // does (dsh-base `tool-registry-native`), so the harness must do it too or
-  // the plugin's shadow install reads a registry that does not exist.
+  // the plugin's shadow install reads a registry that does not exist. A 0.2.2
+  // install reaches the same state through its executor package.
   await ctx.plugin(o.registry)
 
   const h = createHarness()
