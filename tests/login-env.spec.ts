@@ -132,7 +132,9 @@ function runShell(shell: string, script: string, home: string): Promise<{ code: 
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
-    child.on('error', reject)
+    // Name the missing shell instead of surfacing a bare ENOENT: this test
+    // exercises bash and zsh, so both are prerequisites (CI installs zsh).
+    child.on('error', error => reject(new Error(`${shell} is required for this test but could not be spawned: ${error.message}`)))
     child.on('close', code => resolve({ code, stdout, stderr }))
   })
 }

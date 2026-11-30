@@ -81,6 +81,13 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
   if (run.stderr) process.stderr.write(run.stderr)
 
   const verdict = judge(run)
-  if (verdict.code !== 0) console.error(`test-gate: ${verdict.why}`)
+  if (verdict.code !== 0) {
+    console.error(`test-gate: ${verdict.why}`)
+    // Some CI log collectors keep only part of a large step output, and the
+    // assertion detail is the tail of node --test's stdout. Re-emit the last
+    // lines so the reason survives regardless of how the log is captured.
+    const tail = `${run.stdout}\n${run.stderr}`.trimEnd().split('\n').slice(-40).join('\n')
+    if (tail.length > 0) console.error(`test-gate: last lines of the run:\n${tail}`)
+  }
   process.exit(verdict.code)
 }
