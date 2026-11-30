@@ -66,19 +66,15 @@ jobs:
             exit 1
           }
 
-  # The suite is sharded across two identical runners. Each shard needs a real
-  # DSH install because many specs exercise the plugin against the official
-  # packages; sharing the work instead of one long serial run roughly halves the
-  # wall clock. The DSH install is cached by the manifest, and npm by setup-node.
+  # One job, but with the two heavy inputs cached: npm via setup-node and the
+  # DSH install via actions/cache. Sharding this suite across runners was
+  # measured and dropped — each shard pays ~50s of fixed cost (zsh, npm ci,
+  # setup), which cancels the ~40s of test time a second machine removes, and it
+  # left the shards uneven (70s vs 41s). Caching is the real win here.
   test:
-    # Deliberately NOT `needs: verify`: the type/lib check and the suite are
-    # independent, so they run concurrently. `publish` still waits for both, so a
-    # broken type still blocks the release — it just does not delay the suite.
+    # No `needs: verify`: the type/lib check is independent and runs alongside.
+    # `publish` still waits for both, so a broken type blocks the release.
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1]
     steps:
       - uses: actions/checkout@v4
 
@@ -89,7 +85,6 @@ jobs:
 
       # `tests/login-env.spec.ts` exercises both bash and zsh, and the test gate
       # refuses skips, so zsh is a hard prerequisite (the image ships neither).
-      # Skip the apt round-trip when the image already has it.
       - name: Ensure zsh
         run: command -v zsh >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zsh)
 
@@ -97,8 +92,8 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       # Version comes from devDependencies, which pins the DSH line this plugin is
-      # developed against (using the `engines.dsh` lower bound would install
-      # 0.2.2, absent from VERIFIED_TERMINAL_DSH_VERSIONS).
+      # developed against (the `engines.dsh` lower bound would install 0.2.2,
+      # absent from VERIFIED_TERMINAL_DSH_VERSIONS).
       - name: Resolve the DSH version the specs verify against
         run: echo "DSH_VERSION=$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-agent']")" >> "$GITHUB_ENV"
 
@@ -118,22 +113,10 @@ jobs:
       - name: Point the specs at the DSH install
         run: echo "DSH_INSTALL_ROOT=$RUNNER_TEMP/dsh/node_modules/@deepseek-ai/dsh" >> "$GITHUB_ENV"
 
-      # Split the spec files evenly by index so every file runs exactly once
-      # across the shards. Every shard has the DSH install, so no spec is ever run
-      # without it — the split only decides which machine runs which file.
-      - name: Test (shard ${{ matrix.shard }})
-        run: |
-          # Order by file size, then round-robin, so the heavy specs land on
-          # different shards. Splitting by name order clustered them: one shard's
-          # test step ran 74s while the other's ran 41s.
-          mapfile -t all < <(wc -l tests/*.spec.ts | grep -v ' total$' | sort -rn | awk '{print $2}')
-          n=${#all[@]}
-          sel=()
-          for ((i = 0; i < n; i++)); do
-            if (( i % ${{ strategy.job-total }} == ${{ matrix.shard }} )); then sel+=("${all[i]}"); fi
-          done
-          echo "shard ${{ matrix.shard }} runs ${#sel[@]} of $n spec files"
-          node scripts/test-gate.mjs --require-official "${sel[@]}"
+      # No skips allowed: the gate exits non-zero for a skipped, empty, or
+      # summary-less run, so this cannot go green having proved nothing.
+      - name: Test
+        run: npm run test:ci
 
   publish:
     needs: [verify, test]
