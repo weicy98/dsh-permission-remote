@@ -184,7 +184,11 @@ DSH 的 `present` 只认本机文件：它逐个 `lstat` / `resolve` / `stat` �
 
 ## 可选的 `apply_patch` / `str_replace_editor`
 
-DSH 0.2.2 还有两个可选的文件工具，在远端工作区里同样落在这台机器上。两者默认都关着，插件不会替你启用，要在预设或组合里自己打开：把 `@deepseek-ai/dsh-tool-fs` 的 `applyPatch` 设为 `true` 才注册 `apply_patch`（所有官方预设都默认 `false`）；`@deepseek-ai/dsh-tool-str-replace-editor` 是独立包，只在自定义组合里挂载，官方预设不带它。
+DSH 还有两个可选的文件工具，在远端工作区里同样落在这台机器上。插件不会替你启用它们，要在预设或组合里自己打开。
+
+`apply_patch` 的开关在 DSH 0.2.3 变过：0.2.2 及更早是 `applyPatch` 默认 `false`、官方预设全部显式关掉；0.2.3 起未设置的 `applyPatch` **取解析后的 `edit` 值**（`config.applyPatch ?? config.edit`），内置行也不再写这个键。所以开着 `edit` 的预设（含 `standard`、`ptc`、`cordis`）现在**默认就提供** `apply_patch` 及其指引，原生执行下是 JSON 工具、PTC 下是 `run_code` 绑定。要关掉它，在 `tool-fs` 行写 `applyPatch: false`；`minimal` 与 `sdk-minimal` 因为 `edit: false` 仍然不提供。远端会话里该工具由 `src/index.ts` 的 `FS_SURFACE_TOOLS` 守卫与 `REMOTE_APPLY_PATCH_PROMPT` 一起接管，所以「默认开启」不会让它落到本机执行。
+
+`str_replace_editor` 仍是独立包 `@deepseek-ai/dsh-tool-str-replace-editor`，只在自定义组合里挂载，官方预设不带它。
 
 路径写法：
 
