@@ -128,10 +128,10 @@ jobs:
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
-          cache: 'npm'
 
-      - name: Install
-        run: npm ci --no-audit --no-fund
+      # No `npm ci` here: `npm pack` reads package.json and the committed `lib/`,
+      # not node_modules, and the tarball-consumer check installs its own. This
+      # drops a pointless ~15s from the critical path.
 
       # The tag must match the manifest, or the wrong version ships under the
       # right name. This runs before any publish step, including the dry run.
