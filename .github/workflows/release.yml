@@ -71,7 +71,9 @@ jobs:
   # packages; sharing the work instead of one long serial run roughly halves the
   # wall clock. The DSH install is cached by the manifest, and npm by setup-node.
   test:
-    needs: verify
+    # Deliberately NOT `needs: verify`: the type/lib check and the suite are
+    # independent, so they run concurrently. `publish` still waits for both, so a
+    # broken type still blocks the release — it just does not delay the suite.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
