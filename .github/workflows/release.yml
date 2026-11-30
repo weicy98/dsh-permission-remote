@@ -122,16 +122,29 @@ jobs:
           echo "tag v$tag matches package.json"
 
       # Install from the tarball rather than the checkout: it is the artifact npm
-      # serves, and the only place a wrong `files` entry (a missing `lib/`, a
-      # dropped `vendor/upstream`) would surface.
-      - name: Verify the packed tarball loads
+      # serves. The plugin is meant to run inside DSH, so its `@deepseek-ai/*`
+      # peers are absent in a bare consumer and the entry cannot be imported
+      # here; verify what actually matters instead — the files ship, ssh2 installs
+      # and stays an external import, and the removed vendored copy is gone.
+      - name: Verify the packed tarball
         run: |
           npm pack --pack-destination "$RUNNER_TEMP"
           mkdir -p "$RUNNER_TEMP/consumer" && cd "$RUNNER_TEMP/consumer"
           npm init -y > /dev/null
           npm install "$RUNNER_TEMP"/dsh-permission-remote-*.tgz --no-audit --no-fund
-          node -e "const m=require('ssh2'); if (typeof m.Client!=='function') { console.error('ssh2 missing from the tarball'); process.exit(1) } console.log('ssh2 ok')"
-          node --input-type=module -e "const m = await import('dsh-permission-remote'); if (typeof m.apply!=='function') { console.error('plugin entry missing'); process.exit(1) } console.log('entry ok')"
+          node -e "const m=require('ssh2'); if (typeof m.Client!=='function'){console.error('ssh2 missing from the tarball');process.exit(1)} console.log('ssh2 ok')"
+          node -e '
+            const fs=require("fs"), path=require("path");
+            const dir=path.dirname(require.resolve("dsh-permission-remote/package.json"));
+            for (const f of ["lib/index.js","lib/client.js","lib/ptc-shim.mjs","vendor/upstream/ptc-worker.manifest.json"]) {
+              if (!fs.existsSync(path.join(dir,f))) { console.error("missing "+f); process.exit(1) }
+            }
+            if (fs.existsSync(path.join(dir,"vendor/ssh2"))) { console.error("vendored ssh2 still shipped"); process.exit(1) }
+            const host=fs.readFileSync(path.join(dir,"lib/index.js"),"utf8");
+            if (!/from "ssh2"/.test(host)) { console.error("ssh2 is not an external import"); process.exit(1) }
+            if (host.includes("function removeListeners()")) { console.error("ssh2 was inlined"); process.exit(1) }
+            console.log("tarball files + ssh2 external ok")
+          '
 
       # A dry run proves the tarball and credentials without claiming a version.
       - name: Publish (dry run)
