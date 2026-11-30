@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
  * Type-check this plugin against the DSH install that is actually running,
- * not the machine-specific v22.20.0 paths hardcoded in tsconfig.json.
+ * instead of the pinned devDependency copies tsconfig.json points at.
  *
- * `npm run typecheck` remains the fast, pinned check used by CI. This script
- * rewrites every `@deepseek-ai/*` path in tsconfig.json to the located DSH
- * install (or `DSH_INSTALL_ROOT`) and runs the same `tsc --noEmit`, so a host
- * upgrade cannot pass typecheck against the wrong API surface.
+ * `npm run typecheck` remains the fast, self-contained check: its `paths` resolve
+ * to this repo's own `node_modules`, so it validates against the DSH line the
+ * manifest pins without needing a DSH install. This script rewrites every
+ * `@deepseek-ai/*` path in tsconfig.json to the located DSH install (or
+ * `DSH_INSTALL_ROOT`) and runs the same `tsc --noEmit`, so a host upgrade cannot
+ * pass typecheck against the wrong API surface.
  */
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, rmSync } from 'node:fs'

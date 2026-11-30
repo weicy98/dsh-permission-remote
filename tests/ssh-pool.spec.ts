@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { dirname, join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { Client, type ConnectConfig } from '../src/ssh2-client.ts'
 import { SshFailure, SshPool, KEEPALIVE_DETECTION_MS, SSH_KEEPALIVE_INTERVAL_MS, exitFields, isByteLimitExceeded, sshConnectOptions, takeChannelText, truncationMarker } from '../src/ssh-pool.ts'
 
@@ -118,12 +120,13 @@ test('invalidate drops a cached session and closes its connection', async () => 
 /**
  * `sftpMkdir` reaches the SSH channel, so the pool cannot be driven without a
  * server. What is checkable here is the shape it depends on: ssh2's `mkdir`
- * takes the callback as the second argument, and the vendored copy keeps that
- * overload. A rewrite that drops it would turn every create into a silence
+ * takes the callback as the second argument, and the installed release keeps
+ * that overload. A rewrite that drops it would turn every create into a silence
  * rather than an error.
  */
-test('the vendored SFTP client accepts mkdir(path, callback)', async () => {
-  const source = await import('node:fs').then(fs => fs.readFileSync(new URL('../vendor/ssh2/lib/protocol/SFTP.js', import.meta.url), 'utf8'))
+test('the installed SFTP client accepts mkdir(path, callback)', async () => {
+  const ssh2Root = dirname(fileURLToPath(import.meta.resolve('ssh2/package.json')))
+  const source = await import('node:fs').then(fs => fs.readFileSync(join(ssh2Root, 'lib', 'protocol', 'SFTP.js'), 'utf8'))
   assert.match(source, /mkdir\(path, attrs, cb\) \{\n(?:.*\n){0,6}\s+if \(typeof attrs === 'function'\) \{/)
 })
 

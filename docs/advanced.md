@@ -32,6 +32,18 @@ macOS 使用系统自带的 `sandbox-exec`，没有安装按钮。探测失败�
 
 **ripgrep。** `glob` / `grep` 需要远端有 `rg`。连接时会按远端架构上传随插件带上的二进制。本机没有该平台的包时（典型是 Windows 上的 DSH 管 Linux 远端，包管理器只装本平台的 `@vscode/ripgrep-win32-x64`），如果远端 `$HOME/.dsh-permission-remote/rg` 已经能跑 `--version`，探测直接用它，不再下载。还没有这份文件时，主机行会出现「安装 ripgrep」：按远端平台从 npm 源下载 `@vscode/ripgrep-<platform>`，取出 `package/bin/rg` 缓存到 `$DSH_HOME/cache/ripgrep/<platform>/rg`，再重新探测；上传被远端拒绝时也用同一个按钮重试。只有点这个按钮才联网，下载源在设置页填（留空用 npmjs，可填镜像）。都不想用的话，可以在远端自己安装 ripgrep，让 `rg` 出现在 `PATH` 里。
 
+## 本机依赖与安装脚本
+
+插件只有两个运行期包袱：`ssh2`（连接本身）和按平台分发的 `@vscode/ripgrep-<platform>`（上传到远端的 `rg`）。两边都刻意避开了“需要在用户机器上编译”的东西，但方式不同。
+
+**`ssh2` 是普通依赖，走安装脚本审批。** 它的 `install.js` 会尝试用 `node-gyp` 编译一个可选的原生加密加速模块（`sshcrypto.node`）；没有工具链时脚本打印 `Failed to build optional crypto binding` 然后以 `0` 退出。也就是说：批准与否都不影响功能，批准后也不会因为编译失败而让安装失败。pnpm 12 的 `strictDepBuilds` 默认是 `true`，未批准的脚本会让 `pnpm add` 直接以 `ERR_PNPM_IGNORED_BUILDS` 失败，DSH 会把 `ssh2` 记进 profile 的 `pendingBuilds`，在插件页给一个 **Allow these scripts and retry** 按钮；批准结果写在 profile 的 `pnpm-workspace.yaml` 里的 `allowBuilds` 下，之后升级不再询问。
+
+这里**不再**把 ssh2 的源码复制进仓库。以前那样做过，动机是躲开这次审批；代价是这份加密库被冻结在 `1.17.0`，安全更新永远跟不上，而且 tarball 里多背了 2.9 MB 的 C++ 源码和 Windows 二进制。现在由 npm/pnpm 的版本范围管着，升级 `ssh2` 就是改一行 `package.json`。
+
+没有原生加速模块时的实际表现：AES-GCM / ChaCha20-Poly1305 走 Node 的 `crypto` 与内联的 poly1305 WASM，`cpu-features` 缺失只影响 cipher 的排序偏好。仓库里的 `tests/no-build-scripts.spec.ts` 会真跑一遍 `install.js` 并断言它以 `0` 退出，同时断言 `crypto.js` / `constants.js` 对 binding 和 `cpu-features` 的 `require` 仍在 `try/catch` 里——哪天上游把这两条路径改成必需，那条用例会先红。
+
+**ripgrep 是平台包，无安装脚本。** `@vscode/ripgrep` 从 `1.18.0` 起改成“主包 + 每平台一个 optionalDependency”的结构，主包自己不再有 `postinstall`；之前（`1.15.x`、`1.17.x`）的版本会跑脚本下载二进制，是另一处需要审批的坑。所以插件钉 `^1.18.0`，并且主包只在 `devDependencies`（测试里取 `rgPath` 用），运行期只用平台包的 `bin/rg`。
+
 ## 工作区标题、删除与恢复
 
 每台主机下面有「已添加的工作区」，列出从这台机器创建的工作区、远端目录和会话数。可以只从 DSH 列表移除（远端文件不动），也可以把侧栏标题重新标注。

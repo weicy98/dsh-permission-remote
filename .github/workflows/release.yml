@@ -1,0 +1,143 @@
+name: release
+
+# Publish to npm when a version tag is pushed:
+#
+#   npm version patch --no-git-tag-version   # bump + commit yourself
+#   git tag v0.22.2 && git push --tags
+#
+# Publishing uses npm Trusted Publishing (OIDC): no NPM_TOKEN secret is stored
+# anywhere. npm verifies this workflow's identity against the trusted publisher
+# registered for the package, so a fork or a different workflow cannot publish.
+# Register it once, as the package owner:
+#
+#   npm trust github dsh-permission-remote \
+#     --repo weicy98/dsh-permission-remote \
+#     --file release.yml --allow-publish
+#
+# A granular NPM_TOKEN secret also works, but OIDC is preferred: there is no
+# long-lived credential to leak or rotate.
+#
+# Quoted `'on'`: a YAML 1.1 parser reads a bare `on` as the boolean true.
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build and verify without publishing
+        type: boolean
+        default: false
+
+permissions:
+  # Required for the OIDC token npm exchanges for publish rights.
+  id-token: write
+  # `--provenance` attaches a signed link to this repository and workflow.
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # Trusted publishing needs Node >= 22.14 and npm >= 11.5.1. The plugin
+          # itself requires >= 22.5; CI runs the line development uses.
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      # `lib/` is committed because it is what the package runs. Rebuild it from
+      # `src/` and fail when the checked-out bundle is stale, so a release can
+      # never ship code that a local build would not produce.
+      #
+      # A plain `npm ci` warns that esbuild's and ssh2's install scripts are
+      # unapproved and runs neither. That is fine: esbuild ships its platform
+      # binary as an optional dependency and its own script only validates it,
+      # and ssh2's script builds an optional accelerator this plugin does not
+      # need. Both paths are exercised by the suite below.
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      # The integration specs verify this plugin against the real DSH packages.
+      # On a runner the interpreter lives in $RUNNER_TOOL_CACHE, so the
+      # global-install layout those specs once assumed does not exist; without a
+      # DSH root they skip, and the test gate treats a skip as a failure.
+      #
+      # The version comes from devDependencies, which pins the DSH line this
+      # plugin is developed against. Using the `engines.dsh` lower bound instead
+      # would install 0.2.2: allowed by the range, but absent from
+      # VERIFIED_TERMINAL_DSH_VERSIONS, so the terminal contract test would fail
+      # for the wrong reason.
+      #
+      # `--prefix` keeps this install out of the repository; a plain
+      # `npm install` here would change the dependency tree `npm pack` sees.
+      - name: Install the DSH build the integration specs verify against
+        run: |
+          dsh_version="$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-agent']")"
+          echo "installing @deepseek-ai/dsh@$dsh_version for the integration specs"
+          npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/dsh" "@deepseek-ai/dsh@$dsh_version"
+          echo "DSH_INSTALL_ROOT=$RUNNER_TEMP/dsh/node_modules/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+
+      # Rebuild and compare, so the committed bundle is proven to be what the
+      # current source produces. This runs before the suite, which reads lib/.
+      - name: Check the committed bundle matches src
+        run: |
+          npm run build
+          git diff --exit-code -- lib/ || {
+            echo "::error::lib/ is stale: run 'npm run build' and commit the result"
+            exit 1
+          }
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # No skips allowed: the gate exits non-zero for a skipped, empty, or
+      # summary-less run, so this cannot go green having proved nothing.
+      - name: Test
+        run: npm run test:ci
+
+      # The tag must match the manifest, or the wrong version ships under the
+      # right name. This runs before any publish step, including the dry run.
+      - name: Check the tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::tag v$tag does not match package.json version $version"
+            exit 1
+          fi
+          echo "tag v$tag matches package.json"
+
+      # Install from the tarball rather than the checkout: it is the artifact npm
+      # serves, and the only place a wrong `files` entry (a missing `lib/`, a
+      # dropped `vendor/upstream`) would surface.
+      - name: Verify the packed tarball loads
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/consumer" && cd "$RUNNER_TEMP/consumer"
+          npm init -y > /dev/null
+          npm install "$RUNNER_TEMP"/dsh-permission-remote-*.tgz --no-audit --no-fund
+          node -e "const m=require('ssh2'); if (typeof m.Client!=='function') { console.error('ssh2 missing from the tarball'); process.exit(1) } console.log('ssh2 ok')"
+          node --input-type=module -e "const m = await import('dsh-permission-remote'); if (typeof m.apply!=='function') { console.error('plugin entry missing'); process.exit(1) } console.log('entry ok')"
+
+      # A dry run proves the tarball and credentials without claiming a version.
+      - name: Publish (dry run)
+        if: github.event_name == 'workflow_dispatch' && inputs.dry-run
+        run: npm publish --provenance --access public --dry-run
+
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/') && inputs.dry-run != true
+        run: npm publish --provenance --access public
+
+      - name: Summary
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          echo "### \`$name@$version\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Bundles committed in this checkout were verified against $name@$version with provenance." >> "$GITHUB_STEP_SUMMARY"

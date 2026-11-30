@@ -2284,7 +2284,7 @@ function openSftp(client: Client, onFatal?: () => void, onDeadLink?: () => void,
       }
       const api = sftp as unknown as SftpLike
       // ssh2 removes the only `error` listener on this emitter the moment the
-      // session reports `ready` (see `removeListeners` in vendored client.js),
+      // session reports `ready` (see `removeListeners` in ssh2's client.js),
       // but a protocol fault afterwards still emits `error`
       // (`doFatalSFTPError`). An EventEmitter throws on an unhandled `error`
       // event, and dsh treats that as a fatal uncaught exception and exits.

@@ -34,12 +34,6 @@ const host = await build({
   target: 'node22',
   packages: 'external',
   logLevel: 'silent',
-  plugins: [{
-    name: 'external-vendored-ssh2',
-    setup(build) {
-      build.onResolve({ filter: /vendor\/ssh2/ }, args => ({ path: args.path, external: true }))
-    },
-  }],
 })
 
 const clientResult = await build({
@@ -59,10 +53,28 @@ const hostText = host.outputFiles?.[0]?.text
 const clientBundled = clientResult.outputFiles?.[0]?.text
 if (hostText === undefined || clientBundled === undefined) throw new Error('esbuild produced no bundle')
 if (clientBundled.includes('ssh2')) throw new Error('ssh2 leaked into the browser bundle')
-if (/\bfrom ["']ssh2["']/.test(hostText) || /\brequire\(["']ssh2["']\)/.test(hostText)) {
-  throw new Error('host bundle must load vendored ssh2, not the registry package')
+// ssh2 stays a real registry dependency so its own release track (and the
+// profile's one-time build-script approval) keeps governing it. `packages:
+// 'external'` is what keeps it a bare import; assert both halves of that — the
+// specifier survives, and none of ssh2's own code came along for the ride.
+//
+// The inlining marker must be a string that survives esbuild from ssh2's own
+// source. `removeListeners: function` does NOT: client.js declares it as
+// `function removeListeners()`, and a bundled copy keeps that declaration. This
+// was checked by bundling ssh2 on purpose (`packages` omitted) and confirming
+// each marker flips.
+const SSH2_SOURCE_MARKERS = [
+  'function removeListeners()', // client.js
+  'Unable to parse private key', // protocol/keyParser.js
+]
+const inlined = SSH2_SOURCE_MARKERS.filter(marker => hostText.includes(marker))
+if (inlined.length > 0) {
+  throw new Error(`ssh2 was inlined into the host bundle (found ${inlined.map(m => JSON.stringify(m)).join(', ')}); keep packages: 'external'`)
 }
-if (!hostText.includes('vendor/ssh2/lib/index.js')) throw new Error('vendored ssh2 entry missing from host bundle')
+if (!/\bfrom ["']ssh2["']/.test(hostText)) {
+  throw new Error('host bundle must import ssh2 as an external dependency')
+}
+if (hostText.includes('vendor/ssh2')) throw new Error('host bundle still points at the removed vendored ssh2')
 
 const clientText = `window.__ModuleLoader__.load({
   id: ${JSON.stringify(PACKAGE_NAME)},

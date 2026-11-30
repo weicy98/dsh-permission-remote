@@ -19,7 +19,9 @@ dsh plugin --profile web add dsh-permission-remote
 dsh plugin --profile web add /绝对路径/dsh-permission-remote
 ```
 
-不需要改 profile 的 `pnpm-workspace.yaml`；SSH 库随插件带上，安装时没有要批准的构建脚本。装完重启 `dsh web` 并硬刷新页面。设置里会出现 **SSH 主机**，左侧栏上方也会多一个 **SSH 主机** 图标，两个入口是同一份界面和配置。
+**首次安装要点一次「Allow these scripts and retry」。** 插件依赖 `ssh2`，而它的 `install.js` 是包管理器必须询问的那类安装脚本。这个脚本只尝试编译一个**可选**的原生加密加速模块，编译不出来也会以 `0` 退出，没有 C++ 工具链的机器照样用纯 JS / WASM 路径正常连接；批准是安全的，并且会记进 profile 的 `pnpm-workspace.yaml`，之后升级不再询问。这跟 `oracledb` 的安装脚本是同一套流程，不是在编译什么必需的东西。
+
+装完重启 `dsh web` 并硬刷新页面。设置里会出现 **SSH 主机**，左侧栏上方也会多一个 **SSH 主机** 图标，两个入口是同一份界面和配置。
 
 ![SSH hosts](docs/images/ssh-hosts.png)
 
@@ -150,7 +152,29 @@ npm run typecheck
 npm run build
 ```
 
-`lib/` 是安装入口，改完源码需要重新构建。`npm run test:ci` 需要本机装有 DSH 0.2.2；`npm test` 在找不到时会把官方工具集成用例跳过。
+`lib/` 是安装入口，改完源码需要重新构建；`npm run test:ci` 需要本机装有 DSH 0.2.2，`npm test` 在找不到时会把官方工具集成用例跳过。
+
+### 发布
+
+推一个 `v*` tag 就会走 [.github/workflows/release.yml](.github/workflows/release.yml) 自动发布到 npm，不需要手动 `npm publish`，也不需要把 npm token 存进仓库（用的是 npm Trusted Publishing / OIDC）：
+
+```sh
+npm version patch --no-git-tag-version   # 只改 package.json，自己提交
+git commit -am "发布 0.22.2"
+git tag v0.22.2 && git push --tags
+```
+
+工作流在发布前依次跑：`npm ci` → 装一份 DSH 供集成用例使用 → 重新构建并校验 `lib/` 与源码一致 → `typecheck` → `test:ci` → 校验 tag 与 `package.json` 一致 → 从 tarball 装一遍确认能加载 → `npm publish --provenance`。任何一步不过就不发。
+
+`lib/` 由本机构建后提交。CI 会重新构建一次并对比 `lib/`，与当前源码不一致就拒绝发布。
+
+首次发布前，包所有者要在 npm 上登记这个工作流为可信发布者：
+
+```sh
+npm trust github dsh-permission-remote \
+  --repo weicy98/dsh-permission-remote \
+  --file release.yml --allow-publish
+```
 
 ## English
 
@@ -168,7 +192,9 @@ dsh plugin --profile web add dsh-permission-remote                  # npm
 dsh plugin --profile web add /absolute/path/to/dsh-permission-remote # local
 ```
 
-No `pnpm-workspace.yaml` edit; the SSH library ships inside the plugin and install asks for no build-script approval. Restart `dsh web` and hard-refresh. **SSH hosts** appears in Settings and as a sidebar icon — one UI over one configuration.
+**First install asks once: "Allow these scripts and retry".** The plugin depends on `ssh2`, whose `install.js` is the kind of install script a package manager must ask about. That script only tries to compile an **optional** native crypto accelerator and exits `0` even when the compile fails — a machine with no C++ toolchain still connects over the pure-JS and WASM paths. Approving it is safe, and the approval is persisted in the profile's `pnpm-workspace.yaml` so upgrades do not ask again. It is the same flow `oracledb` uses, and nothing required is being compiled.
+
+Restart `dsh web` and hard-refresh. **SSH hosts** appears in Settings and as a sidebar icon — one UI over one configuration.
 
 ### Quick start
 
@@ -261,10 +287,32 @@ The right sidebar's terminal on a remote workspace connects to that host: the sh
 
 ```sh
 npm install
-npm test          # skips the official-tool probe when DSH 0.2.2 is unavailable
-npm run test:ci   # fails instead of skipping; use this in CI
+npm test          # no skips allowed; see below
+npm run test:ci   # also fails when the official tool packages are missing
 npm run typecheck
 npm run build
 ```
 
 `lib/` is the install entry point; rebuild after changing source.
+
+### Releasing
+
+Push a `v*` tag and [.github/workflows/release.yml](.github/workflows/release.yml) publishes to npm — no manual `npm publish`, and no npm token stored in the repository (it uses npm Trusted Publishing / OIDC):
+
+```sh
+npm version patch --no-git-tag-version
+git commit -am "release 0.22.2"
+git tag v0.22.2 && git push --tags
+```
+
+Before publishing, the workflow runs `npm ci`, installs a DSH build for the integration specs, `typecheck`, `test:ci` (zero skips), checks the tag against `package.json`, installs the packed tarball to prove it loads, then `npm publish --provenance`. Any failing step stops the release.
+
+`lib/` is built locally and committed. CI rebuilds it and fails the release when the committed bundle does not match the current source.
+
+Once, as the package owner, register this workflow as a trusted publisher:
+
+```sh
+npm trust github dsh-permission-remote \
+  --repo weicy98/dsh-permission-remote \
+  --file release.yml --allow-publish
+```

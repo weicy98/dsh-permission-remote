@@ -32,14 +32,14 @@
     "src",
     "scripts",
     "locale",
-    "vendor",
+    "vendor/upstream",
     "docs",
     "cordis.patch.yml",
     "README.md"
   ],
   "engines": {
     "node": ">=22.5",
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.2-rc.1 <0.3.0-0"
   },
   "dsh": {
     "bundle": {
@@ -65,31 +65,68 @@
     "typecheck:host": "node --experimental-transform-types scripts/typecheck-host.mjs"
   },
   "dependencies": {
-    "@vscode/ripgrep": "^1.15.11",
-    "asn1": "^0.2.6",
-    "bcrypt-pbkdf": "^1.0.2"
+    "ssh2": "^1.17.0"
   },
   "optionalDependencies": {
-    "@vscode/ripgrep-darwin-arm64": "^1.15.11",
-    "@vscode/ripgrep-darwin-x64": "^1.15.11",
-    "@vscode/ripgrep-linux-arm64": "^1.15.11",
-    "@vscode/ripgrep-linux-x64": "^1.15.11"
+    "@vscode/ripgrep-darwin-arm64": "^1.18.0",
+    "@vscode/ripgrep-darwin-x64": "^1.18.0",
+    "@vscode/ripgrep-linux-arm64": "^1.18.0",
+    "@vscode/ripgrep-linux-x64": "^1.18.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0 || ^4.2.0-alpha.2",
     "@deepseek-ai/cosmokit": "^1.8.6 || ^1.10.0-alpha.2",
-    "@deepseek-ai/dsh-atomic-write": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-credentials": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-fs": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-home-paths": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-sandbox": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-settings": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.1 <0.3.0",
+    "@deepseek-ai/dsh-atomic-write": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-credentials": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-fs": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-home-paths": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-sandbox": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-settings": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.1 <0.3.0-0",
     "@deepseek-ai/schemastery": "^3.19.0 || ^3.20.0-alpha.2",
-    "@deepseek-ai/dsh-fs-patch": ">=0.2.2-rc.1 <0.3.0"
+    "@deepseek-ai/dsh-fs-patch": ">=0.2.2-rc.1 <0.3.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/cosmokit": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-atomic-write": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-credentials": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-fs": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-home-paths": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-sandbox": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-typert-protocol": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-fs-patch": {
+      "optional": true
+    }
   },
   "devDependencies": {
+    "@vscode/ripgrep": "^1.18.0",
     "@deepseek-ai/cordis": "4.2.0-alpha.2",
     "@deepseek-ai/cordis-plugin-group": "1.2.0-alpha.2",
     "@deepseek-ai/cordis-plugin-include": "1.2.0-alpha.2",
