@@ -14,9 +14,6 @@ name: release
 #     --repo weicy98/dsh-permission-remote \
 #     --file release.yml --allow-publish
 #
-# A granular NPM_TOKEN secret also works, but OIDC is preferred: there is no
-# long-lived credential to leak or rotate.
-#
 # Quoted `'on'`: a YAML 1.1 parser reads a bare `on` as the boolean true.
 'on':
   push:
@@ -39,59 +36,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # Fast checks that need neither a DSH install nor a full test run. Kept out of
+  # the test shards so a type or bundle error fails in seconds, not minutes.
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          # Trusted publishing needs Node >= 22.14 and npm >= 11.5.1. The plugin
-          # itself requires >= 22.5; CI runs the line development uses.
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
-
-      # `lib/` is committed because it is what the package runs. Rebuild it from
-      # `src/` and fail when the checked-out bundle is stale, so a release can
-      # never ship code that a local build would not produce.
-      #
-      # A plain `npm ci` warns that esbuild's and ssh2's install scripts are
-      # unapproved and runs neither. That is fine: esbuild ships its platform
-      # binary as an optional dependency and its own script only validates it,
-      # and ssh2's script builds an optional accelerator this plugin does not
-      # need. Both paths are exercised by the suite below.
-      # `tests/login-env.spec.ts` exercises both bash and zsh, and the test gate
-      # refuses skips, so zsh is a hard prerequisite on the runner (it ships
-      # with neither). bash and rg are already present / provided by
-      # @vscode/ripgrep's platform binary.
-      - name: Install test prerequisites
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh
+          # Caches the npm download cache, so `npm ci` is a link step.
+          cache: 'npm'
 
       - name: Install
         run: npm ci --no-audit --no-fund
 
-      # The integration specs verify this plugin against the real DSH packages.
-      # On a runner the interpreter lives in $RUNNER_TOOL_CACHE, so the
-      # global-install layout those specs once assumed does not exist; without a
-      # DSH root they skip, and the test gate treats a skip as a failure.
-      #
-      # The version comes from devDependencies, which pins the DSH line this
-      # plugin is developed against. Using the `engines.dsh` lower bound instead
-      # would install 0.2.2: allowed by the range, but absent from
-      # VERIFIED_TERMINAL_DSH_VERSIONS, so the terminal contract test would fail
-      # for the wrong reason.
-      #
-      # `--prefix` keeps this install out of the repository; a plain
-      # `npm install` here would change the dependency tree `npm pack` sees.
-      - name: Install the DSH build the integration specs verify against
-        run: |
-          dsh_version="$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-agent']")"
-          echo "installing @deepseek-ai/dsh@$dsh_version for the integration specs"
-          npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/dsh" "@deepseek-ai/dsh@$dsh_version"
-          echo "DSH_INSTALL_ROOT=$RUNNER_TEMP/dsh/node_modules/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+      - name: Typecheck
+        run: npm run typecheck
 
-      # Rebuild and compare, so the committed bundle is proven to be what the
-      # current source produces. This runs before the suite, which reads lib/.
+      # `lib/` is committed because it is what the package runs. Rebuild from
+      # `src/` and fail when the checked-out bundle is stale, so a release can
+      # never ship code that a local build would not produce.
       - name: Check the committed bundle matches src
         run: |
           npm run build
@@ -100,13 +66,84 @@ jobs:
             exit 1
           }
 
-      - name: Typecheck
-        run: npm run typecheck
+  # The suite is sharded across two identical runners. Each shard needs a real
+  # DSH install because many specs exercise the plugin against the official
+  # packages; sharing the work instead of one long serial run roughly halves the
+  # wall clock. The DSH install is cached by the manifest, and npm by setup-node.
+  test:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
 
-      # No skips allowed: the gate exits non-zero for a skipped, empty, or
-      # summary-less run, so this cannot go green having proved nothing.
-      - name: Test
-        run: npm run test:ci
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      # `tests/login-env.spec.ts` exercises both bash and zsh, and the test gate
+      # refuses skips, so zsh is a hard prerequisite (the image ships neither).
+      # Skip the apt round-trip when the image already has it.
+      - name: Ensure zsh
+        run: command -v zsh >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zsh)
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      # Version comes from devDependencies, which pins the DSH line this plugin is
+      # developed against (using the `engines.dsh` lower bound would install
+      # 0.2.2, absent from VERIFIED_TERMINAL_DSH_VERSIONS).
+      - name: Resolve the DSH version the specs verify against
+        run: echo "DSH_VERSION=$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-agent']")" >> "$GITHUB_ENV"
+
+      # Install outside the repository so the dependency tree `npm pack` sees is
+      # unchanged. Cached by the manifest: a hit skips the ~50s download.
+      - name: Cache the DSH install
+        id: dsh-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dsh
+          key: dsh-${{ runner.os }}-${{ hashFiles('package.json') }}
+
+      - name: Install the DSH build
+        if: steps.dsh-cache.outputs.cache-hit != 'true'
+        run: npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/dsh" "@deepseek-ai/dsh@$DSH_VERSION"
+
+      - name: Point the specs at the DSH install
+        run: echo "DSH_INSTALL_ROOT=$RUNNER_TEMP/dsh/node_modules/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+
+      # Split the spec files evenly by index so every file runs exactly once
+      # across the shards. Every shard has the DSH install, so no spec is ever run
+      # without it — the split only decides which machine runs which file.
+      - name: Test (shard ${{ matrix.shard }})
+        run: |
+          all=(tests/*.spec.ts)
+          n=${#all[@]}
+          sel=()
+          for ((i = 0; i < n; i++)); do
+            if (( i % ${{ strategy.job-total }} == ${{ matrix.shard }} )); then sel+=("${all[i]}"); fi
+          done
+          echo "shard ${{ matrix.shard }} runs ${#sel[@]} of $n spec files"
+          node scripts/test-gate.mjs --require-official "${sel[@]}"
+
+  publish:
+    needs: [verify, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'npm'
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
 
       # The tag must match the manifest, or the wrong version ships under the
       # right name. This runs before any publish step, including the dry run.
@@ -160,4 +197,4 @@ jobs:
           name="$(node -p "require('./package.json').name")"
           version="$(node -p "require('./package.json').version")"
           echo "### \`$name@$version\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Bundles committed in this checkout were verified against $name@$version with provenance." >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified by the verify job and all test shards; the committed bundle was rebuilt from this checkout." >> "$GITHUB_STEP_SUMMARY"
