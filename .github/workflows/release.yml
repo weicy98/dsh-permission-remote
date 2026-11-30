@@ -123,7 +123,10 @@ jobs:
       # without it — the split only decides which machine runs which file.
       - name: Test (shard ${{ matrix.shard }})
         run: |
-          all=(tests/*.spec.ts)
+          # Order by file size, then round-robin, so the heavy specs land on
+          # different shards. Splitting by name order clustered them: one shard's
+          # test step ran 74s while the other's ran 41s.
+          mapfile -t all < <(wc -l tests/*.spec.ts | grep -v ' total$' | sort -rn | awk '{print $2}')
           n=${#all[@]}
           sel=()
           for ((i = 0; i < n; i++)); do
