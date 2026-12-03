@@ -173,7 +173,13 @@ export interface Harness {
   remove(): void
 }
 
-export function createHarness(): Harness {
+/**
+ * Build a harness.
+ *
+ * There is no mount switch any more: mounts never participate in the filesystem
+ * seam, so every spec exercises the SFTP path that production uses.
+ */
+export function createHarness(_options?: Record<string, never>): Harness {
   const decoyDir = mkdtempSync(path.join(tmpdir(), 'dsh-official-decoy-'))
   const decoyFile = path.join(decoyDir, 'a.ts')
   const decoyContent = 'DECOY LOCAL CONTENT — this file must never be read or changed\nsecond decoy line\n'

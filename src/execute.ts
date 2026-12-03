@@ -1,8 +1,8 @@
 import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, rmdir, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { join, posix } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { FsError } from '@deepseek-ai/dsh-fs'
 import { dshCachePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
@@ -536,10 +536,17 @@ export interface StagedFile {
    * proven readable, which makes the caller pass none).
    */
   readonly path: string
-  /** Byte size of the copy. */
+  /** Byte size reported by the remote host. */
   readonly bytes: number
-  /** SHA-256 of the bytes, lowercase hex. */
-  readonly hash: string
+  /**
+   * SHA-256 of the delivered bytes, lowercase hex.
+   *
+   * `undefined` when no bytes were copied — the mounted case, where the card
+   * opens the remote file in place and there is no local copy to hash. It is
+   * never an empty string, so a caller cannot mistake "not computed" for "the
+   * hash of nothing".
+   */
+  readonly hash: string | undefined
   /** True when these exact bytes were already staged, so nothing was rewritten. */
   readonly reused: boolean
   /**
@@ -564,6 +571,16 @@ export interface PresentStageOptions {
   readonly maxBytes: number
   /** Where to stage. Omitted means the placeholder path, for hosts that cannot open a snapshot. */
   readonly cache?: PresentCache
+  /**
+   * Whether this workspace is really mounted on its placeholder.
+   *
+   * When it is, the placeholder path IS the remote file: `present` records it
+   * and the card opens it later, reading whatever the file holds at that
+   * moment. That is what the upstream tool promises ("Path of an existing
+   * regular file"), so no copy is made. Without a mount the placeholder is
+   * empty, and the historical staging path below still runs.
+   */
+  readonly mounted?: boolean
 }
 
 /**
@@ -597,6 +614,41 @@ async function removeStagedCopies(paths: readonly string[]): Promise<void> {
  * flight deletes its file instead of publishing it. A list removes only those
  * paths, so one caller cannot wipe copies another caller still has on screen.
  */
+/**
+ * Withdraw the delivery copies this plugin staged under one placeholder.
+ *
+ * Used when a workspace is switched to a real mount: rclone refuses a non-empty
+ * mountpoint, and a delivery made while the workspace was unmounted leaves a
+ * file there. Only paths this process recorded as its own are removed, so a
+ * user's file in the same directory is never touched.
+ *
+ * @param localPath the placeholder the mount will occupy
+ * @returns how many files were removed
+ */
+export async function clearStagedUnder(localPath: string): Promise<number> {
+  const prefix = localPath.endsWith('/') ? localPath : `${localPath}/`
+  const mine = [...stagedPlaceholders].filter(target => target.startsWith(prefix))
+  if (mine.length === 0) return 0
+  for (const target of mine) stagedPlaceholders.delete(target)
+  await removeStagedCopies(mine)
+  // A delivery at `out/report.pdf` leaves the `out/` directories behind, and a
+  // mountpoint with one empty subdirectory still counts as non-empty. Prune the
+  // ancestors this delivery created, deepest first, and stop at `localPath`
+  // itself or at the first directory that is not empty.
+  const dirs = new Set<string>()
+  for (const target of mine) {
+    let dir = dirname(target)
+    while (dir.startsWith(prefix) && dir !== localPath && !dirs.has(dir)) {
+      dirs.add(dir)
+      dir = dirname(dir)
+    }
+  }
+  for (const dir of [...dirs].sort((left, right) => right.length - left.length)) {
+    await rmdir(dir).catch(() => undefined)
+  }
+  return mine.length
+}
+
 export async function clearStagedPresentFiles(only?: readonly string[]): Promise<void> {
   if (only !== undefined) {
     const paths = only.filter(target => stagedPlaceholders.delete(target))
@@ -650,6 +702,15 @@ export async function stagePresentFiles(
   // worse, write two temps for the same bytes.
   const pending: Array<PendingSnapshot & { remotePath: string }> = []
   const staged = new Map<string, StagedFile>()
+  /**
+   * Mounted mode: hand the placeholder path straight to `present`.
+   *
+   * The path is a real local file (that is what a mount means), so the tool's
+   * own `lstat`/`resolve`/`stat` see the remote bytes and its verifier passes.
+   * No byte moves here, which is the whole point: a delivery stops being a
+   * transfer and becomes a reference.
+   */
+  const mounted = options?.mounted === true
   /** Remote paths already read in this batch, so one file is transferred once. */
   const seen = new Set<string>()
   /** Fallback-mode reads, published only after the whole batch has been read. */
@@ -670,6 +731,24 @@ export async function stagePresentFiles(
       // twice would waste a transfer and create two temps for the same bytes.
       if (seen.has(remotePath)) continue
       seen.add(remotePath)
+      if (mounted) {
+        // Confirm on the remote that this is a regular file of an acceptable
+        // size, then name its placeholder. The size check still uses the
+        // remote stat: a mount that dropped would otherwise let the check pass
+        // against a stale local view.
+        const info = await presentRemoteInfo(hostApi, host, secret, remotePath, requested, exec)
+        if (info.size > ceiling.limit) throw presentTooLarge(requested, info.size, ceiling)
+        staged.set(remotePath, {
+          // A reference, not a copy: the path is the remote file as seen
+          // through the mount, and there are no local bytes to hash.
+          path: toModelPath(remotePath, route),
+          bytes: info.size,
+          hash: undefined,
+          reused: false,
+          remotePath,
+        })
+        continue
+      }
       const info = await presentRemoteInfo(hostApi, host, secret, remotePath, requested, exec)
       if (info.size > ceiling.limit) throw presentTooLarge(requested, info.size, ceiling)
       if (cache === undefined) {

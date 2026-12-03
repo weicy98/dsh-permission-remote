@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type JSX, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import en from '../../locale/en.json' with { type: 'json' }
 import zh from '../../locale/zh.json' with { type: 'json' }
-import { callHost, changeRemoteRoot, exportHosts, importHosts, installRipgrep, purgeHost as purgeHostRequest, readHosts, readRemoteRootInfo, readWorkspaces, writeRgRegistry, writeTagWorkspaceTitles, writeTransferLimits, TRANSFER_TIMEOUT_MS_MAX, type ClientFace, type DeletedHostView, type HostView, type RemoteRootChange, type RemoteRootInfo, type RemoteWorkspaceView, type RunnerView } from './api.ts'
+import { callHost, changeRemoteRoot, exportHosts, importHosts, installRipgrep, purgeHost as purgeHostRequest, readHosts, readRemoteRootInfo, readWorkspaces, installRclone, installRcloneFromPath, readMountDeps, readMountStatus, remountAll, writeMountDirCacheSeconds, writeMountEnabled, writeMountReadOnly, writeRgRegistry, writeTagWorkspaceTitles, writeTransferLimits, TRANSFER_TIMEOUT_MS_MAX, type ClientFace, type DeletedHostView, type HostView, type RemoteRootChange, type RemoteRootInfo, type RemoteWorkspaceView, type MountDeps, type MountPolicy, type MountStatusView, type RunnerView } from './api.ts'
 import { blankDraft, clampActive, createTarget, draftPortValid, filterEntries, isPathQuery, joinPath, matchRange, mergeEditedHost, parentDir, pickCompletion, resolveUnder, splitPath, stepActive, toDraft, type Draft } from './draft.ts'
 import { importNeedsConfirm } from './import-risk.ts'
 import { rootPromptFor, type RootPrompt } from './root-prompt.ts'
@@ -27,6 +27,49 @@ const TABS: ReadonlyArray<{ id: TabId, label: string }> = [
   { id: 'settings', label: 'tabSettings' },
   { id: 'help', label: 'tabHelp' },
 ]
+
+/** Localised label for one mount state. */
+function mountStateLabel(t: (key: string) => string, state: string): string {
+  switch (state) {
+    case 'mounted': return t('mountStateMounted')
+    case 'mounting': return t('mountStateMounting')
+    case 'failed': return t('mountStateFailed')
+    default: return t('mountStateAbsent')
+  }
+}
+
+/**
+ * One line summarising every workspace's mount.
+ *
+ * "5/6 已挂载" when healthy, and the failing count first when not: the operator
+ * needs to know there is something to look at before reading any row.
+ */
+function mountBarSummary(t: (key: string) => string, rows: readonly MountStatusView[]): string {
+  const wanted = rows.filter(row => row.wanted)
+  const mounted = wanted.filter(row => row.state === 'mounted').length
+  // Everything the settings want mounted but that is not up. A `failed` row is
+  // the common case, but `absent` (never came up) and `mounting` are just as
+  // worth reporting: counting only `failed` showed "0/1 已挂载" with no hint that
+  // one workspace needed attention.
+  const pending = wanted.length - mounted
+  if (pending > 0) return `${t('mountBarPending')} ${pending} · ${mounted}/${wanted.length} ${t('mountStateMounted')}`
+  if (wanted.length === 0) return t('mountStateOffByPolicy')
+  return `${mounted}/${wanted.length} ${t('mountStateMounted')}`
+}
+
+/**
+ * Mount state indexed by workspace.
+ *
+ * The host card already lists its workspaces, so the mount state belongs on
+ * those rows rather than in a second list of the same workspaces further down
+ * the page. Keyed by `hostId` + remote path, which is how a workspace is
+ * identified everywhere else.
+ */
+function mountStateIndex(rows: readonly MountStatusView[]): Map<string, MountStatusView> {
+  const index = new Map<string, MountStatusView>()
+  for (const row of rows) index.set(`${row.hostId}\u0000${row.remotePath}`, row)
+  return index
+}
 
 const MANUAL = [
   // Match the installer's `;` on purpose: a broken third-party apt source makes
@@ -260,6 +303,13 @@ function Section(props: SectionProps): JSX.Element {
   const [transferTimeoutDraft, setTransferTimeoutDraft] = useState('')
   const [rootInfo, setRootInfo] = useState<RemoteRootInfo | null>(null)
   const [rootDraft, setRootDraft] = useState('')
+  const [mountEnabled, setMountEnabled] = useState(false)
+  const [mountReadOnly, setMountReadOnly] = useState(true)
+  const [mountCacheDraft, setMountCacheDraft] = useState('3')
+  const [mountDeps, setMountDeps] = useState<MountDeps | null>(null)
+  const [mountInstallLog, setMountInstallLog] = useState('')
+  const [rclonePathDraft, setRclonePathDraft] = useState('')
+  const [mountRows, setMountRows] = useState<MountStatusView[]>([])
   const [rootPrompt, setRootPrompt] = useState<RootPrompt | null>(null)
   /** Set once the operator accepts the "sessions are open" prompt. */
   const rootForceRef = useRef(false)
@@ -282,6 +332,9 @@ function Section(props: SectionProps): JSX.Element {
     setTransferMaxDraft(String(loaded.transferMaxBytes))
     setTransferTimeoutDraft(String(loaded.transferTimeoutMs))
     setRootDraft(loaded.remoteRoot)
+    setMountEnabled(loaded.mountEnabled)
+    setMountReadOnly(loaded.mountReadOnlyWhenSandboxed)
+    setMountCacheDraft(String(loaded.mountDirCacheSeconds))
     setRevision(loaded.revision)
     return loaded.hosts
   }
@@ -338,6 +391,14 @@ function Section(props: SectionProps): JSX.Element {
     // A host without the newer workspace RPC still has to list and save hosts.
     void reload().catch(error => fail(error))
     void reloadRoot()
+    // Probe the mount dependencies on open, not only after the switch is turned
+    // on: the status line is what tells an operator whether this machine can
+    // mount at all, and it must answer before they commit to enabling it.
+    void reloadMountDeps()
+    // Load the per-workspace list too. It is an in-memory read on the host, and
+    // leaving it empty until a manual refresh made an already-mounted setup look
+    // like nothing was mounted at all.
+    void reloadMountRows()
     void reloadWorkspaces().catch(() => setWorkspaces([]))
   }, [])
 
@@ -481,6 +542,135 @@ function Section(props: SectionProps): JSX.Element {
   }
 
   /** Save the transfer ceiling and deadline; empty or "0" means no limit. */
+  /** Reload the two host-side dependencies a mount needs. */
+  async function reloadMountDeps(): Promise<void> {
+    try {
+      setMountDeps(await readMountDeps(ctx))
+    } catch {
+      setMountDeps(null)
+    }
+  }
+
+  async function toggleMount(enabled: boolean): Promise<void> {
+    setBusy(true)
+    try {
+      await writeMountEnabled(ctx, enabled, revision)
+      setMountEnabled(enabled)
+      await reload()
+      note(t('mountSaved'))
+      // Turning it on is when the dependencies start to matter.
+      if (enabled) {
+        await reloadMountDeps()
+        setMountRows((await readMountStatus(ctx)).mounts)
+      }
+    } catch (error) {
+      note(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function toggleMountReadOnly(enabled: boolean): Promise<void> {
+    setBusy(true)
+    try {
+      await writeMountReadOnly(ctx, enabled, revision)
+      setMountReadOnly(enabled)
+      await reload()
+    } catch (error) {
+      note(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** Re-read what each workspace's mount is doing. */
+  async function reloadMountRows(): Promise<void> {
+    try {
+      setMountRows((await readMountStatus(ctx)).mounts)
+    } catch {
+      setMountRows([])
+    }
+  }
+
+  /** Ask the host to reap dead mounts and bring them back. */
+  async function remountEverything(): Promise<void> {
+    setBusy(true)
+    try {
+      const result = await remountAll(ctx)
+      setMountRows(result.mounts)
+      note(`${t('mountRemounted')} ${result.recovered}${result.failed > 0 ? `，${t('mountRemountFailed')} ${result.failed}` : ''}`)
+    } catch (error) {
+      note(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /**
+   * Install an rclone the operator already has on this machine.
+   *
+   * Exists because the download can be blocked, or take minutes on a slow link.
+   * The path is read on the host, validated there, and copied into the cache;
+   * nothing large crosses the RPC.
+   */
+  async function installMountRcloneFromPath(): Promise<void> {
+    const path = rclonePathDraft.trim()
+    if (path.length === 0) {
+      note(t('mountPickPathFirst'))
+      return
+    }
+    setBusy(true)
+    setMountInstallLog(t('mountInstallingLocal'))
+    try {
+      const result = await installRcloneFromPath(ctx, path)
+      setMountInstallLog(`${t('mountInstalled')} ${result.version} → ${result.path}`)
+      setMountDeps(result.deps)
+      setRclonePathDraft('')
+    } catch (error) {
+      setMountInstallLog(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveMountCache(): Promise<void> {
+    const seconds = Number.parseInt(mountCacheDraft.trim(), 10)
+    if (!Number.isFinite(seconds) || seconds < 1) {
+      note(t('mountCacheInvalid'))
+      return
+    }
+    setBusy(true)
+    try {
+      await writeMountDirCacheSeconds(ctx, seconds, revision)
+      await reload()
+      note(t('mountSaved'))
+    } catch (error) {
+      note(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /**
+   * Download rclone.
+   *
+   * Slow on a poor link (the archive is ~32 MiB), so the button reports that it
+   * is working and the result replaces the log line when it settles.
+   */
+  async function installMountRclone(): Promise<void> {
+    setBusy(true)
+    setMountInstallLog(t('mountInstalling'))
+    try {
+      const result = await installRclone(ctx)
+      setMountInstallLog(`${t('mountInstalled')} ${result.version} → ${result.path}`)
+      setMountDeps(result.deps)
+    } catch (error) {
+      setMountInstallLog(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function saveTransferLimits(): Promise<void> {
     const maxBytes = Number.parseInt(transferMaxDraft.trim(), 10)
     const timeoutMs = Number.parseInt(transferTimeoutDraft.trim(), 10)
@@ -1261,18 +1451,56 @@ function Section(props: SectionProps): JSX.Element {
     if (hosts.every(host => host.id !== row.id) && !orphans.has(row.id)) orphans.set(row.id, [])
   }
 
-  const workspaceRow = (workspace: RemoteWorkspaceView): JSX.Element => (
-    <li key={workspace.workspaceId} className="dsh-ssh-workspace">
-      <div className="dsh-ssh-workspace-text">
-        <span className="dsh-ssh-workspace-title" title={workspace.title}>{workspace.title}</span>
-        <span className="dsh-ssh-workspace-path" title={workspace.remotePath}>{workspace.remotePath}</span>
-      </div>
-      <div className="dsh-ssh-inline">
-        <span className="dsh-ssh-workspace-meta">{workspace.sessions} {t('sessions')}</span>
-        <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void removeWorkspace(workspace.hostId, workspace.workspaceId)}>{t('unregister')}</button>
-      </div>
-    </li>
-  )
+  /**
+   * Mount state for one workspace, built once per render.
+   *
+   * Reading it inside `workspaceRow` would rebuild the whole map for every row;
+   * with N workspaces on one host that is N passes over N entries on each
+   * repaint. The index is a plain lookup table, so build it here where the row
+   * renderer can close over it.
+   */
+  const mountByWorkspace = mountStateIndex(mountRows)
+
+  const workspaceRow = (workspace: RemoteWorkspaceView): JSX.Element => {
+    const mount = mountByWorkspace.get(`${workspace.hostId}\u0000${workspace.remotePath}`)
+    // A row with no mount record is one the plugin has not tried: the row is
+    // still listed, with no badge, rather than claiming "not mounted".
+    const showMount = mountRows.length > 0 && mount !== undefined
+    const label = mount === undefined
+      ? ''
+      : mount.wanted ? mountStateLabel(t, mount.state) : t('mountStateOffByPolicy')
+    return (
+      <li key={workspace.workspaceId} className="dsh-ssh-workspace">
+        <div className="dsh-ssh-workspace-text">
+          <span className="dsh-ssh-workspace-title" title={workspace.title}>
+            {showMount ? (
+              <span
+                className="dsh-ssh-mount-dot"
+                data-state={mount!.wanted ? mount!.state : 'off'}
+                title={label}
+                aria-label={label}
+                role="img"
+              />
+            ) : null}
+            {workspace.title}
+          </span>
+          <span className="dsh-ssh-workspace-path" title={workspace.remotePath}>{workspace.remotePath}</span>
+          {showMount && mount!.reason.length > 0 ? (
+            <span className="dsh-ssh-workspace-mount-reason" title={mount!.reason}>{mount!.reason}</span>
+          ) : null}
+        </div>
+        <div className="dsh-ssh-inline">
+          {showMount ? (
+            <span className="dsh-ssh-mount-badge" data-state={mount!.wanted ? mount!.state : 'off'}>
+              {label}{mount!.readOnly ? ` · ${t('mountReadOnlyTag')}` : ''}
+            </span>
+          ) : null}
+          <span className="dsh-ssh-workspace-meta">{workspace.sessions} {t('sessions')}</span>
+          <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void removeWorkspace(workspace.hostId, workspace.workspaceId)}>{t('unregister')}</button>
+        </div>
+      </li>
+    )
+  }
 
   /**
    * The directory picker, rendered inside the host row it belongs to.
@@ -1517,6 +1745,28 @@ function Section(props: SectionProps): JSX.Element {
       {tab === 'hosts' ? (
         <>
           <p className="dsh-ssh-intro">{t('description')}</p>
+          {/*
+            Mount health sits here, above the host cards, because the state it
+            reports is shown on each card's workspace rows. A second list of the
+            same workspaces further down the page said the same thing twice.
+          */}
+          {/*
+            Shown whenever mounts are on, not only when a workspace exists yet:
+            with no workspace there is nothing to list, but "Refresh" and the
+            dependency state are exactly what an operator needs while setting a
+            host up.
+          */}
+          {mountEnabled || mountRows.length > 0 ? (
+            <div className="dsh-ssh-mount-bar">
+              <span className="dsh-ssh-mount-bar-summary">
+                {mountBarSummary(t, mountRows)}
+              </span>
+              <span className="dsh-ssh-inline">
+                <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void reloadMountRows()}>{t('mountRefreshRows')}</button>
+                <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void remountEverything()}>{t('mountRemountAll')}</button>
+              </span>
+            </div>
+          ) : null}
           {hosts.length > 0 ? (
         <ul className="dsh-ssh-hosts">
           {hosts.map(host => {
@@ -1659,6 +1909,9 @@ function Section(props: SectionProps): JSX.Element {
       ) : null}
       {tab === 'settings' ? (
         <>
+      <div className="dsh-ssh-group">
+        <h3 className="dsh-ssh-group-title">{t('settingsGroupWorkspace')}</h3>
+        <p className="dsh-ssh-group-hint">{t('settingsGroupWorkspaceHint')}</p>
       <label className="dsh-ssh-toggle">
         <input
           type="checkbox"
@@ -1686,7 +1939,11 @@ function Section(props: SectionProps): JSX.Element {
         <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void saveRegistry()}>{t('save')}</button>
         <span className="dsh-ssh-note">{t('rgRegistryHint')}</span>
       </div>
+      </div>
       {/* One ssh_upload / ssh_download: byte ceiling and abort deadline. */}
+      <div className="dsh-ssh-group">
+        <h3 className="dsh-ssh-group-title">{t('settingsGroupTransfer')}</h3>
+        <p className="dsh-ssh-group-hint">{t('settingsGroupTransferHint')}</p>
       <div className="dsh-ssh-registry">
         <label className="dsh-ssh-field" htmlFor="dsh-ssh-transfer-max">
           <span className="dsh-ssh-label">{t('transferMaxBytes')}</span>
@@ -1717,7 +1974,108 @@ function Section(props: SectionProps): JSX.Element {
         <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void saveTransferLimits()}>{t('save')}</button>
         <span className="dsh-ssh-note">{t('transferLimitsHint')}</span>
       </div>
+      </div>
+      {/* Real mounts: makes the placeholder a true remote directory. */}
+      <div className="dsh-ssh-group">
+        <h3 className="dsh-ssh-group-title">{t('settingsGroupMount')}</h3>
+        <p className="dsh-ssh-group-hint">{t('settingsGroupMountHint')}</p>
+      <div className="dsh-ssh-registry">
+        <label className="dsh-ssh-field">
+          <span className="dsh-ssh-label">
+            <input
+              type="checkbox"
+              checked={mountEnabled}
+              disabled={busy}
+              onChange={event => void toggleMount(event.target.checked)}
+            />
+            {' '}{t('mountEnabled')}
+          </span>
+        </label>
+        <span className="dsh-ssh-note">{t('mountEnabledHint')}</span>
+        {/* Shown whether or not the switch is on: a machine that cannot mount
+            should say so before the operator enables a feature it cannot run.
+            Each row names what is missing and what to do about it. */}
+        <div className="dsh-ssh-note">
+          {mountDeps === null ? t('mountDepsUnknown') : (
+            <>
+              <div>{mountDeps.fuse.ok ? `${t('mountFuseReady')} ${mountDeps.fuse.unmountTool}` : `${t('mountFuseMissing')} ${mountDeps.fuse.message}`}</div>
+              <div>{mountDeps.rclone.ok ? `${t('mountRcloneReady')} ${mountDeps.rclone.version}` : `${t('mountRcloneMissing')} ${mountDeps.rclone.message}`}</div>
+            </>
+          )}
+        </div>
+        {mountDeps !== null && !mountDeps.rclone.ok ? (
+          <>
+            <span className="dsh-ssh-inline">
+              <button type="button" className="dsh-ssh-button" disabled={busy || mountDeps.platform === null} onClick={() => void installMountRclone()}>{t('mountInstallRclone')}</button>
+              <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void reloadMountDeps()}>{t('mountRecheck')}</button>
+            </span>
+            {/* Offline route: point at a binary already on this machine. The file
+                is validated on the host, so nothing large crosses the RPC. */}
+            <label className="dsh-ssh-field" htmlFor="dsh-ssh-rclone-path">
+              <span className="dsh-ssh-label">{t('mountLocalPath')}</span>
+              <input
+                id="dsh-ssh-rclone-path"
+                className="dsh-ssh-input"
+                type="text"
+                value={rclonePathDraft}
+                placeholder="/usr/bin/rclone 或 ~/Downloads/rclone"
+                disabled={busy}
+                onChange={event => setRclonePathDraft(event.target.value)}
+              />
+            </label>
+            <span className="dsh-ssh-inline">
+              <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void installMountRcloneFromPath()}>{t('mountInstallFromPath')}</button>
+            </span>
+            <span className="dsh-ssh-note">{t('mountLocalPathHint')}</span>
+            {mountInstallLog.length > 0 ? <span className="dsh-ssh-note">{mountInstallLog}</span> : null}
+            {/* Automatic install can be blocked (no network, no release for
+                this platform), so the manual commands stay visible. */}
+            <div className="dsh-ssh-note">
+              {t('mountManualHint')}
+              <div className="dsh-ssh-conflict-list">
+                {(mountDeps.rclone.manual ?? []).map(row => (
+                  <div key={row.title}>{row.title}: <code>{row.command}</code></div>
+                ))}
+              </div>
+            </div>
+          </>
+        ) : null}
+        {mountEnabled ? (
+          <>
+            <label className="dsh-ssh-field">
+              <span className="dsh-ssh-label">
+                <input
+                  type="checkbox"
+                  checked={mountReadOnly}
+                  disabled={busy}
+                  onChange={event => void toggleMountReadOnly(event.target.checked)}
+                />
+                {' '}{t('mountReadOnly')}
+              </span>
+            </label>
+            <span className="dsh-ssh-note">{t('mountReadOnlyHint')}</span>
+            <label className="dsh-ssh-field" htmlFor="dsh-ssh-mount-cache">
+              <span className="dsh-ssh-label">{t('mountCacheSeconds')}</span>
+              <input
+                id="dsh-ssh-mount-cache"
+                className="dsh-ssh-input"
+                type="text"
+                inputMode="numeric"
+                value={mountCacheDraft}
+                disabled={busy}
+                onChange={event => setMountCacheDraft(event.target.value.replace(/[^0-9]/g, ''))}
+              />
+            </label>
+            <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void saveMountCache()}>{t('save')}</button>
+            <span className="dsh-ssh-note">{t('mountCacheHint')}</span>
+          </>
+        ) : null}
+      </div>
+      </div>
       {/* Where the local mirror of every remote workspace lives. */}
+      <div className="dsh-ssh-group">
+        <h3 className="dsh-ssh-group-title">{t('settingsGroupRoot')}</h3>
+        <p className="dsh-ssh-group-hint">{t('settingsGroupRootHint')}</p>
       <div className="dsh-ssh-registry">
         <label className="dsh-ssh-field" htmlFor="dsh-ssh-root">
           <span className="dsh-ssh-label">{t('remoteRoot')}</span>
@@ -1761,7 +2119,11 @@ function Section(props: SectionProps): JSX.Element {
           </div>
         ) : null}
       </div>
+      </div>
       {/* Host list backup and restore. */}
+      <div className="dsh-ssh-group">
+        <h3 className="dsh-ssh-group-title">{t('settingsGroupBackup')}</h3>
+        <p className="dsh-ssh-group-hint">{t('settingsGroupBackupHint')}</p>
       <div className="dsh-ssh-registry">
         <span className="dsh-ssh-label">{t('hostBackup')}</span>
         <button type="button" className="dsh-ssh-button" disabled={busy} onClick={() => void doExport()}>{t('exportHosts')}</button>
@@ -1801,6 +2163,7 @@ function Section(props: SectionProps): JSX.Element {
             </>
           : null}
         <span className="dsh-ssh-note">{t('hostBackupHint')}</span>
+      </div>
       </div>
         </>
       ) : null}
@@ -1902,6 +2265,20 @@ function Section(props: SectionProps): JSX.Element {
             </select>
           </label>
           <p className="dsh-ssh-note">{t('loginNote')}</p>
+          <label className="dsh-ssh-field" htmlFor="dsh-ssh-host-mount">
+            <span className="dsh-ssh-label">{t('hostMount')}</span>
+            <select
+              id="dsh-ssh-host-mount"
+              className="dsh-ssh-select"
+              value={draft.mount ?? 'inherit'}
+              onChange={event => setDraft({ ...draft, mount: event.target.value as MountPolicy })}
+            >
+              <option value="inherit">{t('hostMountInherit')}</option>
+              <option value="on">{t('hostMountOn')}</option>
+              <option value="off">{t('hostMountOff')}</option>
+            </select>
+          </label>
+          <p className="dsh-ssh-note">{t('hostMountNote')}</p>
           <Field id="dsh-ssh-secret" label={draft.auth === 'password' ? t('password') : t('passphrase')} value={secret} secret onChange={setSecret} />
           {draft.id.length > 0 ? <p className="dsh-ssh-note">{t('secretKeep')}</p> : null}
           <div className="dsh-ssh-actions">

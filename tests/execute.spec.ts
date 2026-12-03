@@ -931,3 +931,90 @@ test('a transport failure is reported as such, not as a missing file', async () 
       && !/no file at/.test(error.message),
   )
 })
+
+// ---------------------------------------------------------------------------
+// Mounted delivery: the placeholder path IS the remote file.
+// ---------------------------------------------------------------------------
+
+test('a mounted workspace delivers the placeholder path without copying', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-present-mount-'))
+  try {
+    process.env.DSH_SSH_REMOTE_ROOT = root
+    const mapping = mapRemoteToLocal('host1', '/srv/app')!
+    const sessionRoute: RemoteRoute = { ...route, remoteCwd: '/srv/app', placeholderCwd: mapping }
+    const exec = { signal: new AbortController().signal }
+    let reads = 0
+    const api = {
+      pool: {
+        sftpAttrs: async () => ({ type: 'file', size: 5 }),
+        async *sftpReadChunks() { reads += 1; yield Buffer.from('hello') },
+      } as unknown as SshPool,
+      hostOf: () => host,
+      secretOf: async () => ({}),
+      statusOf: async () => status,
+      resolveMode: async () => 'read-only' as const,
+    } satisfies ToolHost
+
+    const staged = await stagePresentFiles(api, sessionRoute, [{ path: 'out/report.txt' }], exec, {
+      maxBytes: 0,
+      mounted: true,
+    })
+
+    // The delivery names the placeholder: it is a real local file under a mount.
+    assert.equal(staged.length, 1)
+    assert.equal(staged[0]!.path, join(mapping, 'out', 'report.txt'))
+    assert.equal(staged[0]!.remotePath, '/srv/app/out/report.txt')
+    // Nothing was transferred: a mounted delivery is a reference.
+    assert.equal(reads, 0, 'a mounted delivery must not read the remote file')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a mounted delivery still refuses a file over the ceiling', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-present-mount-'))
+  try {
+    process.env.DSH_SSH_REMOTE_ROOT = root
+    const mapping = mapRemoteToLocal('host1', '/srv/app')!
+    const sessionRoute: RemoteRoute = { ...route, remoteCwd: '/srv/app', placeholderCwd: mapping }
+    const api = {
+      pool: { sftpAttrs: async () => ({ type: 'file', size: 999 }) } as unknown as SshPool,
+      hostOf: () => host,
+      secretOf: async () => ({}),
+      statusOf: async () => status,
+      resolveMode: async () => 'read-only' as const,
+    } satisfies ToolHost
+    await assert.rejects(
+      () => stagePresentFiles(api, sessionRoute, [{ path: 'big.bin' }], {}, { maxBytes: 10, mounted: true }),
+      /over the .*10|too large|exceeds/i,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('an unmounted delivery still copies, because the placeholder is empty', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-present-nomount-'))
+  try {
+    process.env.DSH_SSH_REMOTE_ROOT = root
+    const mapping = mapRemoteToLocal('host1', '/srv/app')!
+    const sessionRoute: RemoteRoute = { ...route, remoteCwd: '/srv/app', placeholderCwd: mapping }
+    let reads = 0
+    const api = {
+      pool: {
+        sftpAttrs: async () => ({ type: 'file', size: 5 }),
+        async *sftpReadChunks() { reads += 1; yield Buffer.from('hello') },
+      } as unknown as SshPool,
+      hostOf: () => host,
+      secretOf: async () => ({}),
+      statusOf: async () => status,
+      resolveMode: async () => 'read-only' as const,
+    } satisfies ToolHost
+    const cache = createPresentCache(join(root, '.deliverables'))
+    const staged = await stagePresentFiles(api, sessionRoute, [{ path: 'out/report.txt' }], {}, { maxBytes: 0, cache })
+    assert.equal(reads, 1, 'without a mount the bytes must be copied')
+    assert.ok(staged[0]!.path.startsWith(cache.root))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

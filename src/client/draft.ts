@@ -30,6 +30,7 @@ export function toDraft(host: HostView): Draft {
     privateKeyPath: host.privateKeyPath,
     opsPolicy: host.opsPolicy,
     loginEnv: host.loginEnv === true,
+    mount: host.mount ?? 'inherit',
   }
 }
 
@@ -44,6 +45,7 @@ export function blankDraft(): Draft {
     privateKeyPath: '',
     opsPolicy: 'ask',
     loginEnv: false,
+    mount: 'inherit',
   }
 }
 
@@ -76,6 +78,7 @@ export function mergeEditedHost(latest: HostView | undefined, form: Draft): Host
     fingerprint: moved ? '' : latest?.fingerprint ?? '',
     opsPolicy: form.opsPolicy,
     loginEnv: form.loginEnv === true,
+    mount: form.mount ?? 'inherit',
   }
 }
 

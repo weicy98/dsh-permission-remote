@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
-import { Config, connectionKeyChanged, normalizeLoginEnv, readConfig, type HostConfig } from '../src/config.ts'
+import { Config, MOUNT_DIR_CACHE_SECONDS_DEFAULT, MOUNT_DIR_CACHE_SECONDS_MAX, connectionKeyChanged, hostMountEnabled, normalizeLoginEnv, normalizeMountCacheSeconds, parseHostImport, readConfig, type HostConfig } from '../src/config.ts'
 import { migrationStatePath, readMigrationState, writeMigrationState } from '../src/migration-state.ts'
 
 const host = (id: string): HostConfig => ({
@@ -224,4 +224,81 @@ test('a corrupt volatile limit falls back to the default, not to "no limit"', ()
     assert.equal(config.transferMaxBytes, 1024 * 1024 * 1024, `maxBytes after ${corrupt}`)
     assert.equal(config.transferTimeoutMs, 0, `timeoutMs after ${corrupt}`)
   }
+})
+
+// ---------------------------------------------------------------------------
+// Mount settings
+// ---------------------------------------------------------------------------
+
+test('mount settings: off by default, so an upgrade changes nothing', () => {
+  const config = readConfig({})
+  assert.equal(config.mountEnabled, false)
+  assert.equal(config.mountDirCacheSeconds, MOUNT_DIR_CACHE_SECONDS_DEFAULT)
+  // 3 s: measured new-entry visibility, and `ls` costs the same as at 60 s.
+  assert.equal(MOUNT_DIR_CACHE_SECONDS_DEFAULT, 3)
+  // Read-only sessions must not gain a local write channel by default.
+  assert.equal(config.mountReadOnlyWhenSandboxed, true)
+})
+
+test('mount settings: a stored value wins over the default', () => {
+  const config = readConfig({ mountEnabled: true, mountDirCacheSeconds: 45, mountReadOnlyWhenSandboxed: false })
+  assert.equal(config.mountEnabled, true)
+  assert.equal(config.mountDirCacheSeconds, 45)
+  assert.equal(config.mountReadOnlyWhenSandboxed, false)
+})
+
+test('mount settings: a volatile write is visible without a reload', () => {
+  const ref = createVolatile(false)
+  const config = readConfig({ mountEnabled: ref })
+  assert.equal(config.mountEnabled, false)
+  updateVolatile(ref, createVolatile(true))
+  assert.equal(config.mountEnabled, true)
+})
+
+test('normalizeMountCacheSeconds: bounded and positive', () => {
+  // 0 makes rclone cache nothing, which defeats the setting.
+  assert.equal(normalizeMountCacheSeconds(0), MOUNT_DIR_CACHE_SECONDS_DEFAULT)
+  assert.equal(normalizeMountCacheSeconds(-5), MOUNT_DIR_CACHE_SECONDS_DEFAULT)
+  assert.equal(normalizeMountCacheSeconds(Number.NaN), MOUNT_DIR_CACHE_SECONDS_DEFAULT)
+  assert.equal(normalizeMountCacheSeconds(9999), MOUNT_DIR_CACHE_SECONDS_MAX)
+  assert.equal(normalizeMountCacheSeconds(12.7), 12)
+})
+
+// ---------------------------------------------------------------------------
+// Per-host mount policy
+// ---------------------------------------------------------------------------
+
+test('hostMountEnabled: inherit follows the global switch', () => {
+  // A row saved before this field existed has no `mount`, so it must not change
+  // behaviour: the global setting decides, exactly as before.
+  assert.equal(hostMountEnabled(undefined, true), true)
+  assert.equal(hostMountEnabled(undefined, false), false)
+  assert.equal(hostMountEnabled('inherit', true), true)
+  assert.equal(hostMountEnabled('inherit', false), false)
+})
+
+test('hostMountEnabled: an explicit host choice beats the global switch', () => {
+  // The whole point of the field: one flaky host off while the rest are on.
+  assert.equal(hostMountEnabled('off', true), false)
+  assert.equal(hostMountEnabled('on', false), true)
+})
+
+test('host schema: mount defaults to inherit and keeps an explicit choice', () => {
+  // `readConfig` is what the plugin actually uses; `Config()` returns a schema
+  // wrapper rather than a plain array.
+  assert.equal(readConfig({ hosts: [host('h1')], deletedHosts: [] }).hosts[0]?.mount, 'inherit')
+  assert.equal(readConfig({ hosts: [{ ...host('h2'), mount: 'off' }], deletedHosts: [] }).hosts[0]?.mount, 'off')
+  assert.equal(readConfig({ hosts: [{ ...host('h2'), mount: 'on' }], deletedHosts: [] }).hosts[0]?.mount, 'on')
+  // A row with no policy must keep following the global switch.
+  assert.equal(hostMountEnabled(undefined, true), true, 'no stored policy follows the switch')
+})
+
+test('host import: mount travels in a backup and only when present', async () => {
+  const file = { version: 1, exportedAt: '', hosts: [{ ...host('h9'), mount: 'off' }], deletedHosts: [] }
+  const parsed = parseHostImport(file)
+  assert.equal(parsed.hosts[0]?.mount, 'off')
+  assert.ok(parsed.present[0]?.has('mount'), 'the key was present, so a merge applies it')
+  // A file without the key must not reset a row that has one.
+  const without = parseHostImport({ version: 1, exportedAt: '', hosts: [host('h9')], deletedHosts: [] })
+  assert.equal(without.present[0]?.has('mount'), false, 'an absent key is not a request to reset')
 })

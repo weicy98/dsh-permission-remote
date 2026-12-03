@@ -11,7 +11,17 @@ import { ToolArgsError, parameterSchemaSpecToJsonSchema, validateArgs, type Para
 import type { CredentialRecord } from '@deepseek-ai/dsh-credentials/types'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { fetchRgBinary, rgPlatformOf } from './rg-fetch.ts'
-import { Config, connectionKeyChanged, exportHostConfig, mergeImportedHosts, normalizeLoginEnv, normalizeOpsPolicy, parseHostImport, readConfig, type DeletedHost, type HostConfig, type HostConfigExport, type HostImportResult, type PluginConfig } from './config.ts'
+import { createMountManager, obscureWithRclone, type MountManager } from './mount-manager.ts'
+import {
+  fetchRcloneBinary,
+  installRcloneFromFile,
+  rcloneCachePath,
+  rclonePlatformOf,
+  rcloneVersionSupported,
+  RCLONE_MIN_VERSION,
+  type RclonePlatform,
+} from './rclone-fetch.ts'
+import { Config, connectionKeyChanged, exportHostConfig, hostMountEnabled, mergeImportedHosts, normalizeLoginEnv, normalizeOpsPolicy, parseHostImport, readConfig, type DeletedHost, type HostConfig, type HostConfigExport, type HostImportResult, type PluginConfig } from './config.ts'
 import { LoginEnvCache, LOGIN_ENV_CAPTURE_MS, loginEnvCaptureCommand, type LoginEnvRead } from './login-env.ts'
 import {
   buildResolveMode,
@@ -22,6 +32,7 @@ import {
   runBash,
   runWorkingDirectory,
   clearStagedPresentFiles,
+  clearStagedUnder,
   stagePresentFiles,
   throwIfAborted,
   withSignal,
@@ -34,6 +45,7 @@ import {
 import { hostLabel, isRemoteMissing, opsHostView, renderOpsCopy, renderOpsDownload, renderOpsExec, renderOpsRead, renderOpsUpload, renderSshWorkspace, resolveOpsHost, runSshCopy, runSshDownload, runSshExec, runSshRead, runSshUpload, runSshWorkspace, runSshWrite, forgetOpsHost, type OpsTransferLimits } from './ops.ts'
 import { addSupersededRoot, childDirectoryPath, clearSupersededRoots, defaultRemoteRoot, encodeRemotePath, expandRemoteRoot, isValidHostId, isPresentCachePath, listingPath, mapRemoteToLocal, normalizeRemoteDirectory, presentCacheRoot, remoteRoot, resolveRemotePath, routeByCwd, setRemoteRootOverride, toModelPath, type RemoteRoute, type Route } from './router.ts'
 import { relocateSessions, sessionLogExists, type SessionRelocationSummary } from './session-relocate.ts'
+import { remotePathInside } from './workspaces.ts'
 import { emptyMigrationState, readMigrationState, writeMigrationState, type MigrationState } from './migration-state.ts'
 import { planRemoteRoot, runMigration, type MigrationReport, type MigrationStrategy } from './migrate.ts'
 import {
@@ -244,6 +256,69 @@ class SshApi extends TypertRemoteService {
   }
 
   /**
+   * What this machine needs before a remote workspace can be mounted.
+   *
+   * `rclone` is a host-side dependency (the mount runs here, not on the SSH
+   * host), so this probes the cache, the legacy helper directory, `PATH`, and an
+   * explicit `DSH_RCLONE` override. `fuse` covers the two kernel prerequisites:
+   * the device node and the unprivileged unmount helper.
+   *
+   * Nothing is downloaded here; `installRclone` is the explicit action.
+   */
+  async mountDeps(): Promise<MountDepsReport> {
+    const platform = rclonePlatformOf(process.platform, process.arch)
+    const rclone = await probeRclone(platform)
+    return { rclone, fuse: probeFuse(), platform }
+  }
+
+  /**
+   * Install an rclone binary the operator already has on this machine.
+   *
+   * The offline / slow-link route: a 32 MiB download can be blocked or take
+   * minutes. The file is validated the same way a download is (non-empty, and
+   * the executable magic must match this machine's platform) and copied into the
+   * cache atomically. There is no published checksum for a local file, so the
+   * result reports `verified: false` and the UI says so rather than implying
+   * the same trust as a verified download.
+   */
+  async installRcloneFromPath(input: { path: string }): Promise<{ ok: true, path: string, platform: string, verified: false, version: string, deps: MountDepsReport }> {
+    const result = await installRcloneFromFile(input.path)
+    const version = await readRcloneVersion(result.path)
+    return { ok: true, path: result.path, platform: result.platform, verified: false, version, deps: await this.mountDeps() }
+  }
+
+  /**
+   * Download, verify, and cache the rclone binary for this host.
+   *
+   * Explicit by design (matching `installRipgrep`): nothing downloads during a
+   * probe or a plugin load. The archive is verified against the release's
+   * published `SHA256SUMS` before anything is written, and a verification
+   * failure refuses the install rather than warning about it.
+   */
+  async installRclone(): Promise<{ ok: true, platform: string, path: string, version: string, deps: MountDepsReport }> {
+    const result = await fetchRcloneBinary({})
+    const version = await readRcloneVersion(result.path)
+    return { ok: true, platform: result.platform, path: result.path, version, deps: await this.mountDeps() }
+  }
+
+  /**
+   * What each workspace's mount is doing right now.
+   *
+   * The settings page needs this because a mount can fail for reasons the
+   * operator has to fix (no rclone, `/dev/fuse` missing, a non-empty
+   * placeholder), and a silent failure looks identical to "off".
+   */
+  async mountStatus(): Promise<{ enabled: boolean, mounts: MountStatusView[] }> {
+    return { enabled: this.core.mountEnabledForStatus(), mounts: this.core.mountStatusViews() }
+  }
+
+  /** Reap dead mounts and bring every workspace back, then report the outcome. */
+  async remountAll(): Promise<{ recovered: number, reaped: number, failed: number, mounts: MountStatusView[] }> {
+    const result = await this.core.reconcileMountsLive()
+    return { ...result, mounts: this.core.mountStatusViews() }
+  }
+
+  /**
    * List a directory for the picker.
    *
    * The picker also accepts a typed path, so a request may arrive as `~`,
@@ -401,6 +476,15 @@ export class Core {
   private relocationTail: Promise<void> = Promise.resolve()
 
   readonly pool: SshPool
+  /**
+   * Real mounts for remote workspaces, when the operator enabled them.
+   *
+   * Assigned by `apply` right after construction: the manager needs `Core`'s own
+   * host/secret lookups, so it cannot be a constructor argument. Optional
+   * because a `Core` built directly (tests, a host without the plugin patch)
+   * has no manager, and every caller here must then behave as "nothing mounted".
+   */
+  mounts: MountManager | undefined
   private config: PluginConfig
   private readonly status = new Map<string, Promise<RunnerStatus>>()
   private readonly shellLists = new Map<string, Promise<SidebarShell[]>>()
@@ -529,6 +613,9 @@ export class Core {
       this.config.deletedHosts = this.config.deletedHosts.filter(item => item.host.id !== hostId)
       await this.persistHosts()
     }
+    // Every workspace of this host is gone, so its mounts have nothing left to
+    // serve; release them or they linger until the plugin unloads.
+    await this.mounts?.releaseHost(hostId).catch(() => undefined)
     this.pool.invalidate(hostId)
     closeSharedProbes(hostId)
     this.status.delete(hostId)
@@ -546,6 +633,9 @@ export class Core {
     const row = this.listWorkspaces().find(item => item.workspaceId === workspaceId)
     if (row === undefined) return false
     if (row.hostId !== hostId) throw new Error(`workspace ${workspaceId} does not belong to SSH host ${hostId}`)
+    // Unmount before the row disappears: a mount left on an unregistered
+    // placeholder would keep the directory busy for a later re-registration.
+    await this.mounts?.release(hostId, row.remotePath).catch(() => undefined)
     return this.workspaces.delete(workspaceId)
   }
 
@@ -566,6 +656,190 @@ export class Core {
     if (!this.config.tagWorkspaceTitles) return
     const changed = await this.tagWorkspaces()
     if (changed > 0) this.ctx.logger?.info(`[@dsh-permission-remote] tagged ${changed} workspace title(s) with their SSH host`)
+  }
+
+  /**
+   * The rclone binary a mount would use, or `undefined` when this host has none.
+   *
+   * Resolution order is the documented one (`DSH_RCLONE`, the downloaded cache,
+   * the earlier helper directory). It is re-probed per call rather than cached:
+   * a settings-page install writes the binary while the plugin is running, and a
+   * cache from load time would keep reporting "not installed".
+   */
+  mountRclonePath(): string | undefined {
+    const platform = rclonePlatformOf(process.platform, process.arch)
+    if (platform === null) return undefined
+    for (const candidate of rcloneCandidates(platform)) {
+      if (existsSync(candidate)) return candidate
+    }
+    return undefined
+  }
+
+  /**
+   * Whether this host's workspaces should be mounted.
+   *
+   * The per-host `mount` field wins over the global switch; `inherit` (the
+   * default, and what a row saved before the field existed means) follows it.
+   */
+  mountEnabledFor(hostId: string): boolean {
+    const host = this.config.hosts.find(item => item.id === hostId)
+    return hostMountEnabled(host?.mount, this.config.mountEnabled)
+  }
+
+  /** Mount one remote workspace, when this host may be mounted. */
+  async ensureMount(hostId: string, remotePath: string): Promise<void> {
+    if (!this.mountEnabledFor(hostId)) return
+    await this.mounts?.ensure(hostId, remotePath).catch(() => undefined)
+  }
+
+  /** Seconds rclone may reuse one directory listing. */
+  mountDirCacheSeconds(): number {
+    return this.config.mountDirCacheSeconds
+  }
+
+  /**
+   * Whether a mount must be read-only right now.
+   *
+   * True when the operator asked for it and no session could currently write
+   * through the remote sandbox — the conservative direction, since a writable
+   * mount would be a local channel around that sandbox.
+   */
+  mountShouldBeReadOnly(hostId: string, remotePath: string): boolean {
+    if (!this.config.mountReadOnlyWhenSandboxed) return false
+    // MEASURED: `sandboxPolicy.resolve({})` does NOT answer for a session. The
+    // service keys on `{ session }`, and without one it returns the process-wide
+    // standing mode — which is `workspace-write` on a default install even while
+    // a session sits at `read-only`. Keying the decision on that value would have
+    // left the mount writable for exactly the session this protection exists for.
+    //
+    // A mount is per workspace while a policy is per session, so the answer is
+    // per workspace: if any session sitting in this workspace is sandboxed, the
+    // mount must be read-only, because that session would otherwise get a local
+    // write channel around its own sandbox. With no session here, the standing
+    // mode is the best available answer.
+    let sawSession = false
+    for (const cwd of this.sessionCwds.values()) {
+      const route = routeByCwd(cwd)
+      if (route.kind !== 'remote') continue
+      if (route.hostId !== hostId) continue
+      if (route.remoteCwd !== remotePath && !remotePathInside(remotePath, route.remoteCwd)) continue
+      sawSession = true
+      if (this.sessionModeOf(cwd) !== 'danger-full-access') return true
+    }
+    if (sawSession) return false
+    // No live session in this workspace: fall back to the standing mode.
+    try {
+      return this.ctx.sandboxPolicy.resolve({}).mode !== 'danger-full-access'
+    } catch {
+      // An unresolvable policy is treated as sandboxed: fail closed.
+      return true
+    }
+  }
+
+  /**
+   * The sandbox mode of one live session, from its cwd.
+   *
+   * The policy service keys on a Session object, which this map does not hold;
+   * `resolveMode` is the same seam the tools use and accepts a session-shaped
+   * request. An unresolvable answer is reported as sandboxed so callers fail
+   * closed.
+   */
+  private sessionModeOf(cwd: string): string {
+    try {
+      const resolved = this.ctx.sandboxPolicy.resolve({ session: { header: { cwd } } as never })
+      return resolved.mode
+    } catch {
+      return 'read-only'
+    }
+  }
+
+  /**
+   * Reap dead mounts and bring them back.
+   *
+   * Called on a timer and after a remote command fails. Mounts are the only
+   * part of this plugin whose health lives outside the SSH pool, so a crashed
+   * rclone would otherwise stay "mounted" in this process's memory while every
+   * local read hit `Transport endpoint is not connected`.
+   */
+  async reconcileMountsLive(): Promise<{ recovered: number, reaped: number, failed: number }> {
+    if (this.mounts === undefined) return { recovered: 0, reaped: 0, failed: 0 }
+    // Per host: a host that was switched off must be released, and one that is
+    // still on must be recovered. A single global check cannot express that.
+    const live = this.mounts.list()
+    if (live.length === 0) return { recovered: 0, reaped: 0, failed: 0 }
+    let released = 0
+    for (const record of live) {
+      if (this.mountEnabledFor(record.hostId)) continue
+      await this.mounts.release(record.hostId, record.remotePath).catch(() => undefined)
+      released += 1
+    }
+    if (released === live.length) return { recovered: 0, reaped: released, failed: 0 }
+    const result = await this.mounts.reconcile()
+    if (result.recovered > 0) {
+      this.ctx.logger?.info(`[@dsh-permission-remote] remounted ${result.recovered} workspace(s) after their mount went away`)
+    }
+    return result
+  }
+
+  /** Whether the global mount switch is on, for the settings page. */
+  mountEnabledForStatus(): boolean {
+    return this.config.mountEnabled
+  }
+
+  /**
+   * One row per registered workspace, joined with its mount state.
+   *
+   * A workspace with no record is reported as `absent` rather than omitted: the
+   * operator needs to see that a workspace which should be mounted is not.
+   */
+  mountStatusViews(): MountStatusView[] {
+    const records = new Map<string, { state: string, reason: string, readOnly: boolean }>()
+    for (const record of this.mounts?.list() ?? []) {
+      records.set(`${record.hostId}\u0000${record.remotePath}`, record)
+    }
+    const byId = new Map(this.config.hosts.map(host => [host.id, host]))
+    // A host the operator deleted keeps its workspaces listed; its tombstone is
+    // the only place left that names it.
+    const tombstone = new Map(this.config.deletedHosts.map(item => [item.host.id, item.host]))
+    const nameOf = (hostId: string): { name: string, address: string } => {
+      const live = byId.get(hostId)
+      if (live !== undefined) return { name: hostTag(live), address: live.host }
+      const gone = tombstone.get(hostId)
+      if (gone !== undefined) return { name: hostTag(gone), address: gone.host }
+      return { name: hostId, address: '' }
+    }
+    return this.listWorkspaces().map(row => {
+      const found = records.get(`${row.hostId}\u0000${row.remotePath}`)
+      const host = nameOf(row.hostId)
+      return {
+        hostId: row.hostId,
+        hostName: host.name,
+        hostAddress: host.address,
+        remotePath: row.remotePath,
+        title: row.title,
+        state: found?.state ?? 'absent',
+        reason: found?.reason ?? '',
+        readOnly: found?.readOnly === true,
+        wanted: this.mountEnabledFor(row.hostId),
+      }
+    })
+  }
+
+  /** Whether this session's placeholder is a real mount right now. */
+  mountsCovering(placeholderPath: string): boolean {
+    return this.mounts?.coversPath(placeholderPath) === true
+  }
+
+  /**
+   * Re-create every mount this configuration implies.
+   *
+   * Runs once per load. Registered workspaces are the source of truth, so a
+   * workspace removed while the plugin was down is simply not mounted. A host
+   * that was deleted keeps its rows listed but has no live config entry, which
+   * the manager reports as a failure rather than mounting.
+   */
+  async restoreMounts(): Promise<void> {
+    await this.reconcileMounts()
   }
 
   requireHost(hostId: string): HostConfig {
@@ -739,6 +1013,15 @@ export class Core {
     return () => { this.attrFlushers.delete(flush) }
   }
 
+  /**
+   * Drop cached remote attributes after a command may have changed them.
+   *
+   * Deliberately still runs for a mounted host. A mount serves `stat` for the
+   * mounted subtree only; the same host's other workspaces, and any remote path
+   * outside a mounted root, still read the attribute cache. Skipping the flush
+   * per host would leave those stale, so the flush is cheap insurance rather
+   * than redundancy — see `docs/mount-backed-design.md` §1.5.
+   */
   forgetHostAttrs(hostId: string): void {
     for (const flush of this.attrFlushers) {
       try {
@@ -882,6 +1165,9 @@ export class Core {
       ])
     }
     this.config.hosts = this.config.hosts.filter(item => item.id !== hostId)
+    // A deleted host may be re-added with a different address or credential, so
+    // a live mount from the old configuration must not keep serving its tree.
+    await this.mounts?.releaseHost(hostId).catch(() => undefined)
     this.pool.invalidate(hostId)
     closeSharedProbes(hostId)
     this.status.delete(hostId)
@@ -991,6 +1277,69 @@ export class Core {
     if (String(ns) !== 'permission-remote') return
     this.applyRemoteRootOverride()
     this.ctx.logger?.info(`[@dsh-permission-remote] remote root setting changed; routing now uses ${remoteRoot()}`)
+    // The mount switch (and the read-only switch) must take effect without a
+    // restart: the settings page reports success immediately, so the work has to
+    // happen now. Turning it off gets no sweep — the live mounts stay until the
+    // workspace is removed, the plugin unloads, or the session's mode changes,
+    // because unmounting under an open session would break its reads mid-flight.
+    void this.reconcileMounts().catch(error => {
+      this.ctx.logger?.warn(`[@dsh-permission-remote] could not apply the mount setting: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
+
+  /**
+   * Bring the live mounts in line with the current settings.
+   *
+   * Enabled: mount every registered workspace (each call adopts a live mount and
+   * remounts one whose read-only mode no longer matches). Disabled: release
+   * everything, because a mount left behind would keep serving local reads for a
+   * feature the operator turned off.
+   */
+  /**
+   * Release every mount so a root migration sees empty placeholders.
+   *
+   * Separate from {@link reconcileMounts}: that one also decides whether mounts
+   * *should* be on, while a migration only needs "nothing is mounted right now".
+   * Conflating the two made a second `releaseAll` run through the disabled
+   * branch of `reconcileMounts`, which is confusing to read and easy to break.
+   *
+   * @returns whether anything was mounted, so the caller knows to restore.
+   */
+  async releaseMountsForMigration(): Promise<boolean> {
+    const had = (this.mounts?.list().length ?? 0) > 0
+    await this.mounts?.releaseAll().catch(() => undefined)
+    return had
+  }
+
+  /**
+   * Put the mounts back after a migration released them.
+   *
+   * Restores regardless of the current `mountEnabled` value when mounts were
+   * live a moment ago: the operator did not turn the feature off, a migration
+   * did, and leaving them down would silently disable a feature they enabled.
+   */
+  async restoreMountsAfterMigration(hadMounts: boolean): Promise<void> {
+    // "Were there mounts a moment ago" decides whether to restore at all: a
+    // migration released them, and it did not change any setting. Which hosts
+    // get one back is still the per-host policy's call, so an operator who
+    // switched a host off does not get it mounted again here.
+    if (!hadMounts || this.mounts === undefined) return
+    for (const row of this.listWorkspaces()) {
+      if (!this.mountEnabledFor(row.hostId)) continue
+      await this.mounts.ensure(row.hostId, row.remotePath).catch(() => undefined)
+    }
+  }
+
+  async reconcileMounts(): Promise<void> {
+    const rows = this.listWorkspaces()
+    // Release what the settings no longer want, then mount what they do.
+    for (const row of rows) {
+      if (this.mountEnabledFor(row.hostId)) continue
+      await this.mounts?.release(row.hostId, row.remotePath).catch(() => undefined)
+    }
+    for (const row of rows) {
+      await this.ensureMount(row.hostId, row.remotePath)
+    }
   }
 
   /** The effective placeholder root and the built-in default. */
@@ -1101,6 +1450,14 @@ export class Core {
       return { status: 'unchanged', oldRoot, root: newRoot, ...summaryCounts(relocation) }
     }
     const opened = this.remoteWorkspaceRows()
+    // Release every mount before planning. A mounted placeholder is a live
+    // directory whose contents are the REMOTE tree: `planRemoteRoot` would walk
+    // it and copy every remote file into the new root (measured: `cp -r` on a
+    // mount copies the remote bytes), and a rename would fail outright with
+    // `Device or resource busy`. Once unmounted the placeholder is the empty
+    // directory the migration expects, and `reconcileMounts` puts the mounts
+    // back on the new root afterwards.
+    const hadMounts = await this.releaseMountsForMigration()
     // Plan before anything is asked or written: a target that is inside the old
     // root, or that is not a directory, must be an error rather than a
     // confirmation prompt the operator can only answer into a failure.
@@ -1116,13 +1473,19 @@ export class Core {
     // would be migrated again without the confirmation.
     const accounted = opened.reduce((sum, item) => sum + item.ws.sessionIds.length, 0)
     const sessions = Math.max(accounted, this.liveSessionsUnder(opened))
-    if (sessions > 0 && !opts.force) return { status: 'has-sessions', oldRoot, root: newRoot, sessions }
+    if (sessions > 0 && !opts.force) {
+      // Nothing moved: put the mounts back where they were.
+      await this.restoreMountsAfterMigration(hadMounts).catch(() => undefined)
+      return { status: 'has-sessions', oldRoot, root: newRoot, sessions }
+    }
     if (!plan.targetWasEmpty && opts.strategy === undefined && plan.conflicts.length > 0) {
+      await this.restoreMountsAfterMigration(hadMounts).catch(() => undefined)
       return { status: 'needs-strategy', oldRoot, root: newRoot, conflicts: plan.conflicts }
     }
     if (opts.strategy !== undefined && opts.acceptedConflicts !== undefined) {
       const accepted = new Set(opts.acceptedConflicts)
       if (plan.conflicts.some(conflict => !accepted.has(conflict))) {
+        await this.restoreMountsAfterMigration(hadMounts).catch(() => undefined)
         return { status: 'needs-strategy', oldRoot, root: newRoot, conflicts: plan.conflicts }
       }
     }
@@ -1139,6 +1502,7 @@ export class Core {
     } catch (error) {
       // The old root was only read from, so it is still the authoritative one.
       // The target may hold a partial copy, which nothing points at yet.
+      await this.restoreMountsAfterMigration(hadMounts).catch(() => undefined)
       throw new Error(`copying the remote root to ${newRoot} failed: ${errorText(error)}`)
     }
     // Register at the new paths before the setting changes. A failure here still
@@ -1221,6 +1585,10 @@ export class Core {
     if (stuck.length > 0) {
       throw new Error(`the remote root is now ${newRoot}, but ${stuck.length} workspace registration(s) could not be removed from the old root (${stuck.join(', ')})`)
     }
+    // The mounts were released so the copy saw empty placeholders; bring them
+    // back on the new root. Best effort: the migration itself already succeeded,
+    // and a mount that fails here is retried by the periodic health check.
+    await this.restoreMountsAfterMigration(hadMounts).catch(() => undefined)
     return { status: 'changed', oldRoot, root: newRoot, migration, workspacesRemapped, ...summaryCounts(relocation) }
   }
 
@@ -1669,6 +2037,11 @@ export class Core {
     const requested = title?.trim() || posix.basename(resolved) || resolved
     const nextTitle = createdWorkspaceTitle(host, requested, this.taggingEnabled)
     const workspace = await this.workspaces.create(local, nextTitle)
+    // Bring the mount up after the row exists, so the placeholder is one the
+    // registry already knows. Fire-and-forget: a mount failure must not fail a
+    // workspace that works fine without it, and the reason is logged by the
+    // manager.
+    void this.ensureMount(host.id, resolved)
     // `create` keeps an existing record's title; only a new row carries ours.
     return { path: workspace.path, remotePath: resolved, title: workspace.title, created: true }
   }
@@ -1887,6 +2260,208 @@ function assertHostId(hostId: string): void {
   if (!isValidHostId(hostId)) throw new Error('host id must be a lowercase credential key: it starts with a letter and contains only letters, digits, and hyphens')
 }
 
+/** One way a host can end up without a usable rclone. */
+export interface MountInstallHint {
+  readonly title: string
+  readonly command: string
+}
+
+/** What `mountDeps` reports for the rclone half. */
+export interface RcloneDepView {
+  readonly ok: boolean
+  /** Reported by `rclone version`; empty when the binary could not run. */
+  readonly version: string
+  /** Absolute path of the binary that was found, when one was. */
+  readonly path: string
+  /** Release platform for this host, or empty when the host is unsupported. */
+  readonly platform: string
+  /** Machine-readable reason when `ok` is false. */
+  readonly reason: '' | 'unsupported-host' | 'no-rclone' | 'too-old' | 'not-executable'
+  /** Human-facing next step; empty when `ok`. */
+  readonly message: string
+  /** Copyable commands for a manual install, when auto-install cannot be used. */
+  readonly manual: readonly MountInstallHint[]
+}
+
+/** What `mountDeps` reports for the kernel half. */
+export interface FuseDepView {
+  readonly ok: boolean
+  readonly devicePresent: boolean
+  readonly unmountTool: string
+  readonly reason: '' | 'no-device' | 'no-unmount-tool'
+  readonly message: string
+}
+
+export interface MountDepsReport {
+  readonly rclone: RcloneDepView
+  readonly fuse: FuseDepView
+  /** `null` on a host rclone has no release build for. */
+  readonly platform: RclonePlatform | null
+}
+
+/**
+ * Copyable install commands, mirroring the bubblewrap guidance in the UI.
+ *
+ * Kept here (not in the client bundle) because the reason a manual install is
+ * needed is decided on the host: an unsupported platform and a blocked network
+ * need different advice.
+ */
+/** One workspace's mount, as the settings page shows it. */
+export interface MountStatusView {
+  readonly hostId: string
+  readonly remotePath: string
+  readonly title: string
+  readonly state: string
+  readonly reason: string
+  readonly readOnly: boolean
+  /**
+   * Whether the settings currently want this workspace mounted.
+   *
+   * Without it, "off by policy" and "tried and failed" both read as a blank
+   * state, and the operator cannot tell which one to fix.
+   */
+  readonly wanted: boolean
+  /**
+   * Display name for the host this workspace belongs to, and its address.
+   *
+   * The list groups by host, so every row carries what the group header needs.
+   * Resolved on the host: a deleted host has no config row, and the settings
+   * page would otherwise have to guess from the id.
+   */
+  readonly hostName: string
+  readonly hostAddress: string
+}
+
+/** How often a mounted workspace is checked for still being mounted. */
+export const MOUNT_WATCH_INTERVAL_MS = 30_000
+
+export const MOUNT_MANUAL_INSTALL: readonly MountInstallHint[] = Object.freeze([
+  { title: 'Debian/Ubuntu', command: 'sudo apt-get update; sudo apt-get install -y rclone' },
+  { title: 'Fedora/RHEL', command: 'sudo dnf install -y rclone' },
+  { title: 'Arch', command: 'sudo pacman -S rclone' },
+  { title: 'macOS', command: 'brew install rclone' },
+  {
+    title: '离线',
+    command: '把 rclone-current-<平台>.zip 解压出的 rclone 放到 ~/.dsh/cache/rclone/<平台>/rclone，并 chmod +x',
+  },
+  { title: '自定义位置', command: 'DSH_RCLONE=/绝对路径/rclone 启动 dsh，即可跳过探测顺序' },
+])
+
+/** Candidate binaries, first match wins. Mirrors the documented resolution order. */
+export function rcloneCandidates(platform: RclonePlatform | null): string[] {
+  const candidates: string[] = []
+  const override = process.env.DSH_RCLONE
+  if (typeof override === 'string' && override.trim().length > 0) candidates.push(override.trim())
+  if (platform !== null) candidates.push(rcloneCachePath(platform))
+  // The directory the earlier standalone helper used, still read for continuity.
+  candidates.push(joinPath(resolveDshHome(), 'remote-mount', 'bin', 'rclone'))
+  return candidates
+}
+
+/**
+ * Run `<binary> version` and return its first line.
+ *
+ * A spawn failure is not an exception here: it is the normal answer for a
+ * candidate that does not exist, and for one that exists but cannot execute.
+ */
+export async function readRcloneVersion(binary: string): Promise<string> {
+  try {
+    const { execFile } = await import('node:child_process')
+    const stdout = await new Promise<string>((resolve, reject) => {
+      execFile(binary, ['version'], { timeout: 10_000, windowsHide: true }, (error, out) => {
+        if (error !== null) reject(error)
+        else resolve(String(out))
+      })
+    })
+    return stdout.split('\n', 1)[0]?.replace(/^rclone\s+/i, '').trim() ?? ''
+  } catch {
+    return ''
+  }
+}
+
+/** Probe the documented rclone resolution order without downloading anything. */
+export async function probeRclone(platform: RclonePlatform | null): Promise<RcloneDepView> {
+  const manual = MOUNT_MANUAL_INSTALL
+  if (platform === null) {
+    return {
+      ok: false,
+      version: '',
+      path: '',
+      platform: '',
+      reason: 'unsupported-host',
+      message: `${process.platform}/${process.arch} 没有 rclone 官方发布包，也无法使用 FUSE 挂载；远端工作区按原方式工作`,
+      manual,
+    }
+  }
+  let sawUnrunnable = false
+  for (const candidate of rcloneCandidates(platform)) {
+    const version = await readRcloneVersion(candidate)
+    if (version.length === 0) {
+      if (existsSync(candidate)) sawUnrunnable = true
+      continue
+    }
+    if (!rcloneVersionSupported(version)) {
+      return {
+        ok: false,
+        version,
+        path: candidate,
+        platform,
+        reason: 'too-old',
+        message: `rclone ${version} 太旧，需要 ${RCLONE_MIN_VERSION} 以上（挂载用到的 --daemon-wait 与 host_keys）`,
+        manual,
+      }
+    }
+    return { ok: true, version, path: candidate, platform, reason: '', message: '', manual: [] }
+  }
+  return {
+    ok: false,
+    version: '',
+    path: '',
+    platform,
+    reason: sawUnrunnable ? 'not-executable' : 'no-rclone',
+    message: sawUnrunnable
+      ? '找到一个 rclone 但无法执行（权限或架构不符）；可用「安装 rclone」重新下载'
+      : '没有找到 rclone；点「安装 rclone」自动下载，或按下面的命令手动安装',
+    manual,
+  }
+}
+
+/**
+ * Probe the two FUSE prerequisites this host needs.
+ *
+ * The device node is what the kernel offers; `fusermount3` is the helper that
+ * lets an unprivileged process unmount again. Both are required, and neither
+ * can be created by the plugin.
+ */
+export function probeFuse(): FuseDepView {
+  const device = existsSync('/dev/fuse')
+  const tool = ['fusermount3', 'fusermount'].find(name => {
+    for (const dir of ['/usr/bin', '/bin', '/usr/local/bin', '/sbin', '/usr/sbin']) {
+      if (existsSync(joinPath(dir, name))) return true
+    }
+    return false
+  }) ?? ''
+  if (!device) {
+    return {
+      ok: false,
+      devicePresent: false,
+      unmountTool: tool,
+      reason: 'no-device',
+      message: '/dev/fuse 不存在；容器或非 Linux 宿主无法挂载，需要用 --device /dev/fuse --cap-add SYS_ADMIN 启动',
+    }
+  }
+  if (tool.length === 0) {
+    return {
+      ok: false,
+      devicePresent: true,
+      unmountTool: '',
+      reason: 'no-unmount-tool',
+      message: '缺少 fusermount3；Debian/Ubuntu 上是 fuse3 包，macOS 上是 macFUSE',
+    }
+  }
+  return { ok: true, devicePresent: true, unmountTool: tool, reason: '', message: '' }
+}
+
 function isPayload(value: unknown): value is GrantPayload {
   return typeof value === 'object' && value !== null
 }
@@ -1905,7 +2480,7 @@ function grantPayload(material: SecretMaterial, previous: GrantPayload): GrantPa
 }
 
 function markRemote(service: SshApi): void {
-  const methods = ['testConnection', 'trustFingerprint', 'probe', 'installDeps', 'installRipgrep', 'listDir', 'createDir', 'createWorkspace', 'listWorkspaces', 'tagWorkspaces', 'removeWorkspace', 'restoreHost', 'purgeHost', 'saveSecret', 'saveHost', 'refreshLoginEnv', 'deleteHost', 'remoteRootInfo', 'changeRemoteRoot', 'exportHosts', 'importHosts']
+  const methods = ['testConnection', 'trustFingerprint', 'probe', 'installDeps', 'installRipgrep', 'mountDeps', 'installRclone', 'installRcloneFromPath', 'mountStatus', 'remountAll', 'listDir', 'createDir', 'createWorkspace', 'listWorkspaces', 'tagWorkspaces', 'removeWorkspace', 'restoreHost', 'purgeHost', 'saveSecret', 'saveHost', 'refreshLoginEnv', 'deleteHost', 'remoteRootInfo', 'changeRemoteRoot', 'exportHosts', 'importHosts']
   Object.defineProperty(Object.getPrototypeOf(service), REMOTE_METHODS, {
     configurable: true,
     value: Object.freeze({
@@ -2071,6 +2646,26 @@ export function installRemoteApprovalDetail(ctx: AgentContext, core: Core): () =
 export function apply(rawCtx: Context, rawConfig?: unknown): void {
   const ctx = rawCtx as unknown as HostContext
   const core = new Core(ctx, readConfig(rawConfig), ctx.workspaceRegistry)
+  // One manager per plugin instance. It is inert until `ensure` is called, so
+  // constructing it at load costs nothing and `mountEnabled` can stay off.
+  const mounts: MountManager = createMountManager({
+    hostOf: hostId => core.listHosts().find(host => host.id === hostId),
+    secretOf: host => core.secret(host),
+    rclonePath: () => core.mountRclonePath(),
+    // Read per attempt, so a Settings change applies to the next mount.
+    dirCacheSecondsOf: () => core.mountDirCacheSeconds(),
+    readOnlyFor: (hostId, remotePath) => core.mountShouldBeReadOnly(hostId, remotePath),
+    // Bounded so a permanently unreachable host stops being retried.
+    maxRecoveryAttempts: 3,
+    // A delivery made while unmounted leaves a copy in the placeholder, and
+    // rclone refuses a non-empty mountpoint. Withdraw exactly those copies.
+    clearPluginStage: localPath => clearStagedUnder(localPath),
+    logger: {
+      warn: message => ctx.logger?.warn(message),
+      info: message => ctx.logger?.info?.(message),
+    },
+  })
+  core.mounts = mounts
   // A fresh load starts with no superseded roots: a leftover from a previous
   // plugin instance would make an unrelated directory look like a placeholder.
   clearSupersededRoots()
@@ -2110,6 +2705,10 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
     // Snapshots are not affected: they are content addressed and pruned by age,
     // so a card recorded before the unload keeps opening after a reload.
     await clearStagedPresentFiles()
+    // Unmount before the pool goes away: an rclone daemon holding an SSH
+    // connection would outlive the session that owns it, and a stale mount on a
+    // reloaded plugin would be adopted as "already mounted" by the next load.
+    await mounts.releaseAll().catch(() => undefined)
     clearWorkerCache()
     // Also drop the process-wide spill directory when it is empty; directories
     // still holding advertised recovery artifacts are deliberately retained.
@@ -2217,6 +2816,13 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
   // service is active and returns nothing, and the install would not retry.
   rawCtx.inject(['fs'], bridged => {
     const ready = bridged as unknown as HostContext
+    // Mounts deliberately do NOT participate in the filesystem seam. The
+    // plugin's own read/write tools keep going to the SSH host directly, so they
+    // always see fresh bytes and stay inside the remote sandbox; the mount only
+    // makes the same tree readable by local consumers (the left file list, `@`
+    // completion, third-party plugins). Routing them through the mount would
+    // trade correctness for speed: a mounted read can serve a cached size or an
+    // `unexpected EOF` when another process changed the file.
     const removeFs = installRemoteFs(ready, core)
     fsPatchReady = removeFs !== undefined || remoteFsInstalled(ready)
     // Install the worker path map before uploads: uploads' wrapper composes
@@ -2335,6 +2941,33 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
   void core.autoTagWorkspaces().catch(error => {
     ctx.logger?.warn(`[@dsh-permission-remote] workspace title tagging failed: ${error instanceof Error ? error.message : String(error)}`)
   })
+  // Bring back the mounts an earlier run had. FUSE mounts do not survive a
+  // restart, so the placeholder would be empty again until something recreates
+  // them. Sequential on purpose: each mount forks a daemon, and a burst of them
+  // against one host is what the user notices as a stall.
+  /**
+   * Periodic mount health check.
+   *
+   * A FUSE mount dies silently as far as this process is concerned: rclone can
+   * exit while the record still says `mounted`, and every local read then hits
+   * `Transport endpoint is not connected`. The check is a single `mountpoint`
+   * per mount (a few milliseconds), and it is skipped entirely while no mount is
+   * enabled, so it costs nothing in the default configuration.
+   *
+   * 30 s is deliberately far longer than the directory cache: a shorter tick
+   * would spend more time probing than the failure it detects.
+   */
+  const mountWatch = setInterval(() => {
+    void core.reconcileMountsLive().catch((error: unknown) => {
+      ctx.logger?.warn(`[@dsh-permission-remote] mount health check failed: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }, MOUNT_WATCH_INTERVAL_MS)
+  // An unref'd timer must not keep the process alive on its own.
+  mountWatch.unref?.()
+  ctx.effect(() => () => clearInterval(mountWatch))
+  void core.restoreMounts().catch((error: unknown) => {
+    ctx.logger?.warn(`[@dsh-permission-remote] could not restore mounts: ${error instanceof Error ? error.message : String(error)}`)
+  })
   // Resume what an earlier root migration could not finish: sweep sessions
   // still on a persisted old root and restore the workspace groups that had to
   // wait for this load. Runs after load so a failure cannot block the plugin.
@@ -2443,10 +3076,16 @@ async function runPresent(
     if (typeof record.path !== 'string') throw new FsError('Cannot present a file: each entry needs a string path', 'FS_NOT_FOUND')
     return { path: record.path }
   })
-  const cache = await core.presentDeliveryCache(route)
+  // A mounted workspace makes a delivery a reference, not a copy: the
+  // placeholder path is the remote file, so `present` records it and the card
+  // reads whatever is there when it is opened. Without a mount the placeholder
+  // is empty and the historical staging path below runs instead.
+  const mounted = core.mountsCovering(route.placeholderCwd)
+  const cache = mounted ? undefined : await core.presentDeliveryCache(route)
   const staged = await stagePresentFiles(host, route, files, exec, {
     maxBytes: core.transferLimits().maxBytes,
     cache,
+    mounted,
   })
   // Replace each path with the staged one and keep every other field, so a
   // description survives. The lists always line up: staging returns one entry

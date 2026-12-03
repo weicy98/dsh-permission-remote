@@ -181,6 +181,9 @@ test('a snapshot delivery that finishes during unload keeps the published bytes'
     // after a reload, and it is the path an unload must not have touched.
     const reopened = await openPresentCache()
     assert.ok(reopened)
+    // A snapshot delivery always has a hash; only a mounted (zero-copy)
+    // delivery leaves it undefined.
+    assert.ok(staged.hash !== undefined, 'a snapshot delivery must carry its hash')
     const snapshot = reopened.targetFor(staged.hash, 'report.txt')
     assert.equal(snapshot, staged.path)
     assert.equal(await readFile(snapshot, 'utf8'), 'hello')
@@ -263,8 +266,10 @@ test('plugin unload leaves published snapshots for the card to open', async () =
     assert.equal(await readFile(snapshot, 'utf8'), 'pdf')
     const reopened = await openPresentCache()
     assert.ok(reopened)
-    assert.equal(reopened.targetFor(staged[0]!.hash, 'report.pdf'), snapshot)
-    assert.equal(await readFile(reopened.targetFor(staged[0]!.hash, 'report.pdf'), 'utf8'), 'pdf')
+    const hash = staged[0]!.hash
+    assert.ok(hash !== undefined, 'a snapshot delivery must carry its hash')
+    assert.equal(reopened.targetFor(hash, 'report.pdf'), snapshot)
+    assert.equal(await readFile(reopened.targetFor(hash, 'report.pdf'), 'utf8'), 'pdf')
   } finally {
     await scratch.dispose()
   }

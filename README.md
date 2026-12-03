@@ -31,7 +31,7 @@ dsh plugin --profile web add /绝对路径/dsh-permission-remote
 2. **测试并信任。** 第一次连接会显示主机指纹；确认并信任后，插件用只读沙箱 profile 真跑一次 `true`。
 3. **准备远端依赖。** `glob` / `grep` 需要 `rg`，连接时会自动上传对应架构的二进制，主机行也有「安装 ripgrep」按钮。Linux 上受限命令需要 bubblewrap，主机行可代为安装（`sudo -n`），也提供可复制的发行版命令；macOS 使用系统自带的 `sandbox-exec`。安装与下载源细节见[详细说明](docs/advanced.md#远端依赖安装)。
 4. **创建工作区。** 点主机的「浏览目录」，选中远端目录后「把当前目录做成工作区」。目录选择器的筛选、路径补全和键盘说明见[详细说明](docs/advanced.md#目录选择器)。
-5. **打开会话。** 从侧栏打开新工作区即可。对话里的读写、搜索和命令都发生在远端；左侧文件列表和 `@` 补全仍扫本机占位目录，右侧文件树列出远端目录。
+5. **打开会话。** 从侧栏打开新工作区即可。对话里的读写、搜索和命令都发生在远端；右侧文件树列出远端目录。左侧文件列表和 `@` 补全默认仍扫本机占位目录——要在那边也看到远端内容，开启下面「真实挂载」。
 
 ## 主机设置
 
@@ -65,6 +65,60 @@ dsh plugin --profile web add /绝对路径/dsh-permission-remote
 「远端根目录」是本地存放所有远端工作区占位目录的位置，默认 `~/.dsh/remote`，可用 `DSH_SSH_REMOTE_ROOT` 覆盖。改目录请用「保存并迁移」：目标为空时整棵复制，已有内容时合并并可选择保留目标或覆盖；工作区里的会话会一并重注册。迁移细节、旧版本受损会话的手工恢复步骤见[详细说明](docs/advanced.md#迁移与恢复)。
 
 「主机配置备份」可导出/导入主机列表（不含口令和私钥口令）。「导入并合并」只更新文件里真正出现的字段；地址变化会清掉旧口令和旧指纹。导入后请重新测试连接、按需重填口令。
+
+## 真实挂载
+
+默认关闭。开启后插件用 `rclone` 把远端工作区经 SFTP 以 FUSE 方式挂到本地占位目录上，占位路径于是成为**真实的远端目录**：
+
+- 左侧文件列表、`@` 补全直接读到远端内容，不需要为它们单独接线；
+- 依赖本地路径的第三方插件（Git 面板等）能正常工作，包括看 diff **内容**；
+- `present` 交付一个文件时不再复制字节，卡片打开看到的是该文件**当前**的内容，与本地工作区一致；
+- 目录可被 `fs.watch` 监听，侧栏不再需要手动刷新。
+
+**前置条件全部在宿主机上**（运行 DSH 的那台机器），远端 SSH 主机不需要装任何东西：
+
+| 条件 | 说明 |
+|---|---|
+| `/dev/fuse` | 内核设备节点。容器里需要 `--device /dev/fuse --cap-add SYS_ADMIN` |
+| `fusermount3` | 非特权卸载工具；Debian/Ubuntu 在 `fuse3` 包里，macOS 用 macFUSE |
+| `rclone` ≥ 1.60 | 见下面三种装法 |
+
+`rclone` 是**宿主机的一份二进制**，装一次对这台 DSH 的所有 SSH 主机生效；它会被放到
+`<DSH_HOME>/cache/rclone/<平台>/rclone`，不污染系统 PATH，也不需要 sudo。
+
+设置页的状态行在**打开对话框时就探测**（不必先开启开关），三行分别报告 `/dev/fuse`、
+`fusermount3` 和 `rclone`，缺失时直接显示「安装 rclone」按钮和分平台命令。
+
+三种装法，按需选：
+
+1. **点「安装 rclone」**（推荐）：从 `downloads.rclone.org` 取当前版本，比对官方
+   `SHA256SUMS`，校验通过才写入。校验失败或版本文件读不到都会**拒绝安装**，不会装进来路不明的二进制。
+   慢速链路可能要几分钟（32 MiB，实测某网络下约 7 分钟）。
+2. **包管理器**：页面列出 Debian/Ubuntu、Fedora/RHEL、Arch、macOS 的现成命令。
+3. **`DSH_RCLONE=/绝对路径/rclone`**：启动 `dsh` 前设置，直接用它，跳过探测顺序。
+
+「安装 rclone」走固定 HTTPS 源，校验该发行版公布的 `SHA256SUMS`，**校验不通过就拒绝安装**；它从不在插件加载或探测时自动下载。
+
+设置页另有两项：
+
+- **只读档位下只读挂载**（默认开）：会话是 `read-only` 时挂载也挂成只读，避免挂载变成绕过远端沙箱的本地写入通道。
+- **目录缓存（秒，默认 10）**：rclone 复用一次目录列表的时长。插件自己的写入会让它提前失效；这一项只约束远端其它进程的改动。
+
+**边界：插件自己的工具一律走远端，不因挂载而改道。**
+
+挂载只解决「本地也能看到远端内容」，不改变对话里工具的执行位置：
+
+| 谁 | 走哪 |
+|---|---|
+| 对话里的 `bash`、`read`、`write`、`edit`、`grep`、`glob`、`run_code` | **SSH + 远端沙箱**（与未挂载时完全相同） |
+| 左侧文件列表、`@` 补全、第三方插件（如 Git 面板）的本地读取 | 挂载点 |
+| `present` 交付 | 仍用远端 `stat` 校验，只是把**路径**交给卡片 |
+
+这是刻意的取舍：挂载是 rclone 的一层缓存，读它可能拿到过期的大小，甚至在别处改了文件后报 `Input/output error`；而插件工具直接问远端，永远是新鲜字节，写入也仍然过沙箱与审批。
+- 挂载点必须是空目录。占位目录本来就是空的；里面有东西时插件会报告原因而不是强挂。
+- 主机密钥按「设置里已信任的那条指纹」固定；指纹不匹配就拒绝挂载，不做首次自动信任。
+- 重启后 FUSE 挂载不会自己恢复，插件加载时会按已注册的工作区重新建立。
+- 只在 Linux（含 WSL2）上验证；Windows 宿主没有 `/dev/fuse`，macOS 未验证。
 
 ## 权限
 
@@ -133,7 +187,7 @@ dsh plugin --profile web add /绝对路径/dsh-permission-remote
 
 ## 已知限制
 
-- **只有对话里的工具在远端。** 左侧文件列表和 `@` 补全仍扫本机占位目录；右侧文件树列出远端，但自动刷新不可用。远端 `bash` 结束后属性缓存会清掉；侧栏、运维工具和运行代码改过的文件，手动刷新后属性仍可能滞后约 5 秒。用户上传的非图片文件会先复制到远端 `~/.dsh-permission-remote/uploads/`，单文件大小和超时跟着设置页的「单次传输上限」和「单次传输超时」；默认 1 GiB、默认不设超时。字节填 `0` 表示不设字节上限。复制分段进行，按约 1 MiB 的字节预算保持在途。超过上限的对话附件会记一条警告并被跳过，这一轮对话继续，该附件不会变成远端路径（对话上传没有审批环节）。
+- **只有对话里的工具在远端**（未开启真实挂载时）。左侧文件列表和 `@` 补全扫本机占位目录；右侧文件树列出远端，自动刷新不可用。开启「真实挂载」后，占位目录本身就是远端目录，这些限制随之消失，并额外获得一个本地可监听的目录（`fs.watch` 可用）。远端 `bash` 结束后属性缓存会清掉；侧栏、运维工具和运行代码改过的文件，手动刷新后属性仍可能滞后约 5 秒。用户上传的非图片文件会先复制到远端 `~/.dsh-permission-remote/uploads/`，单文件大小和超时跟着设置页的「单次传输上限」和「单次传输超时」；默认 1 GiB、默认不设超时。字节填 `0` 表示不设字节上限。复制分段进行，按约 1 MiB 的字节预算保持在途。超过上限的对话附件会记一条警告并被跳过，这一轮对话继续，该附件不会变成远端路径（对话上传没有审批环节）。
 - **`present` 可用。** 快照目录能打开时，插件把远端文件分段复制到本机的内容寻址快照（`<占位根>/.deliverables/<sha256>/<文件名>`），再用快照路径调用官方 `present`。快照目录打不开时退回整段缓冲，单文件仍不超过 256 MiB。卡片和预览拿到的是本机副本；远端原文件不动，快照只读、不可变，改过内容再交付不会顶掉旧卡片。上限跟随设置页的单次传输上限，另有 256 MiB 快照硬顶；任一文件失败整次拒绝。卸载不删已交付的快照；快照按 30 天过期，全部快照合计上限 1 GiB。细节见[详细说明](docs/advanced.md#交付文件present)。
 - **文件工具已经是官方 `dsh-tool-fs` 的工具层。** `read`、`write`、`edit`、`read_image`、`apply_patch` 的 schema、校验和审批由 DSH 提供；插件只实现远端 `ctx.fs` 的 `writeText`/`editText`/`patchText` 等后端方法，不会把文件写到本机 placeholder。
 - **可选的 `apply_patch` / `str_replace_editor`。** 由组合配置决定是否提供：`apply_patch` 在 DSH 0.2.3 起默认跟随 `edit`（`applyPatch ?? edit`），所以开着 `edit` 的预设现在默认就有它，写 `applyPatch: false` 可关；`str_replace_editor` 仍是独立包，挂载才有。启用后在远端执行，遵守同一套 Permissions、审批和沙箱，整补丁先预检、失败不回滚。细节见[详细说明](docs/advanced.md#可选的-apply_patch--str_replace_editor)。
@@ -283,7 +337,7 @@ The right sidebar's terminal on a remote workspace connects to that host: the sh
 ### Known limitations
 
 - **Only conversation tools run remotely.** The left file list and `@` completion still use the local placeholder tree; the right file tree lists the remote directory but cannot auto-refresh. A remote `bash` drops the attribute cache when it exits; files changed from the sidebar, ops tools, or Run Code can still lag ~5 s on manual refresh. Non-image uploads are copied to `~/.dsh-permission-remote/uploads/` and follow the transfer ceiling and timeout on the settings page: 1 GiB and no deadline by default. A byte ceiling of `0` means no ceiling. The copy keeps about 1 MiB of bytes in flight. An over-ceiling attachment is skipped with a warning and the turn continues; that attachment is not published as a remote path (chat uploads have no approval step).
-- **`present` works** by copying the remote file into a content-addressed local snapshot (`<placeholder root>/.deliverables/<sha256>/<name>`) and then calling the official tool with that path. When the snapshot directory can be opened the copy is chunked; when it cannot, the file is buffered up to the same 256 MiB cap. The remote original is untouched, snapshots are read-only and immutable, and re-delivering changed content never replaces an older card's bytes. The size limit follows the transfer setting with a 256 MiB snapshot ceiling, and any bad file refuses the whole call. Unloading the plugin keeps delivered snapshots; they expire after 30 days, and all snapshots together are capped at 1 GiB. Details: [detailed notes](docs/advanced.md#交付文件present).
+- **`present` delivers a path, like everywhere else.** Tool calls still verify the file over SSH; only the path handed to the card changes. With a real mount the placeholder IS the remote file, so the card opens whatever that file holds when you click it. Without a mount the placeholder is empty, so the plugin still copies the bytes into a content-addressed local snapshot (`<placeholder root>/.deliverables/<sha256>/<name>`) as a fallback; that copy is read-only and immutable, expires after 30 days, and is capped at 1 GiB. Details: [detailed notes](docs/advanced.md#交付文件present).
 - **File tools already use the official `dsh-tool-fs` surface.** `read`, `write`, `edit`, `read_image`, and `apply_patch` keep DSH schemas, validation, and approvals; the plugin only implements the remote `ctx.fs` backend methods such as `writeText`/`editText`/`patchText`, never a local write to the placeholder.
 - **Optional `apply_patch` / `str_replace_editor`** follow the composition. Since DSH 0.2.3 `apply_patch` defaults to the resolved `edit` value (`applyPatch ?? edit`), so a preset with `edit` on offers it unless the row sets `applyPatch: false`; `str_replace_editor` still comes only from mounting its own package. They then run remotely under the same Permissions, approval, and sandbox; a patch is preflighted first and is not rolled back on failure. Details: [detailed notes](docs/advanced.md#可选的-apply_patch--str_replace_editor).
 - **Windows-hosted DSH** exposes only the remote `bash` in a remote workspace; `pwsh` / `powershell` / `cmd` are filtered and guarded. A `complete: true` persona is not rewritten.

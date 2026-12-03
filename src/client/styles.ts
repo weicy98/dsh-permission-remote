@@ -202,6 +202,94 @@ const CSS = `
   line-height: 18px;
   word-break: break-all;
 }
+
+/*
+ * Per-workspace mount state.
+ *
+ * This was rendered with dsh-ssh-conflict-list, which is monospace and meant
+ * for path-conflict previews: the rows read as code and the whole block sat on
+ * the same flex row as its two buttons, so one workspace wrapped next to them.
+ * It is a small status table: a fixed-width state badge, then the name, then an
+ * optional reason that is allowed to wrap.
+ */
+/*
+ * Mount health, shown on the workspace rows inside each host card.
+ *
+ * It used to be a second list at the bottom of the settings tab, repeating every
+ * workspace the host card already lists. The state belongs on that row, and the
+ * badge is duplicated as a small dot beside the title so the eye finds a failing
+ * workspace without reading the right-hand column.
+ */
+.dsh-ssh-mount-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.22));
+  border-radius: var(--dsw-radius-md, 6px);
+  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.04));
+}
+.dsh-ssh-mount-bar-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-ssh-mount-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  vertical-align: baseline;
+  background: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.9));
+}
+.dsh-ssh-mount-dot[data-state='mounted'] {
+  background: var(--dsw-alias-state-success-primary, #15803d);
+}
+.dsh-ssh-mount-dot[data-state='failed'] {
+  /* The theme defines no error token; warn is the closest one it has. */
+  background: var(--dsw-alias-state-warn-label, #b45309);
+}
+.dsh-ssh-mount-badge {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.dsh-ssh-mount-badge[data-state='mounted'] {
+  color: var(--dsw-alias-state-success-primary, #15803d);
+}
+.dsh-ssh-mount-badge[data-state='failed'] {
+  color: var(--dsw-alias-state-warn-label, #b45309);
+}
+/* The reason is a third line under the path: one line, ellipsised, full text on
+   hover. Wrapping it made a failing row three times as tall. */
+.dsh-ssh-workspace-mount-reason {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-state-warn-label, #b45309);
+}
+.dsh-ssh-conflict-list {
+  margin: 2px 0;
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 18px;
+  word-break: break-all;
+}
+
 /* Title and its action read as one group on the left rather than the button
    floating at the far edge of a wide settings page. */
 /* The add button only exists on the hosts tab, and it is taller than the title
@@ -507,6 +595,37 @@ const CSS = `
   font-size: 14px;
   font-weight: 500;
   line-height: 22px;
+}
+/*
+ * One titled group in the settings tab.
+ *
+ * The tab had grown to five unrelated blocks in a row with no headings, so
+ * "which field belongs to what" was unreadable. Each group owns a heading and
+ * a hairline above it; the first group has no rule.
+ */
+.dsh-ssh-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.22));
+}
+.dsh-ssh-group:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.dsh-ssh-group > .dsh-ssh-group-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-ssh-group > .dsh-ssh-group-hint {
+  margin: -4px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.9));
 }
 .dsh-ssh-manual {
   display: flex;

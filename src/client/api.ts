@@ -1,5 +1,8 @@
 /** Browser calls into the host Typert service. ssh2 never enters this bundle. */
 
+/** Per-host mount override; `inherit` follows the global switch. */
+export type MountPolicy = 'inherit' | 'on' | 'off'
+
 export interface HostView {
   id: string
   name: string
@@ -12,6 +15,11 @@ export interface HostView {
   opsPolicy: 'ask' | 'trust' | 'deny'
   /** Absent on rows saved before the switch existed. Treated as off. */
   loginEnv: boolean
+  /**
+   * Per-host mount override. Absent on rows saved before the field existed,
+   * which means `inherit` — the global switch decides.
+   */
+  mount?: MountPolicy
 }
 
 export interface RunnerView {
@@ -67,6 +75,9 @@ export interface SettingsNamespace {
     remoteRoot?: string
     transferMaxBytes?: number
     transferTimeoutMs?: number
+    mountEnabled?: boolean
+    mountDirCacheSeconds?: number
+    mountReadOnlyWhenSandboxed?: boolean
   }
   revision: number
 }
@@ -81,7 +92,64 @@ export interface ClientFace {
 
 const NS = 'permission-remote'
 
+/** One host-side dependency a mount needs, as the settings page shows it. */
+export interface MountDepView {
+  ok: boolean
+  /** rclone: the reported version. fuse: the unmount tool that was found. */
+  version: string
+  path: string
+  platform: string
+  reason: string
+  message: string
+  /** rclone only: copyable commands when an automatic install cannot be used. */
+  manual?: ReadonlyArray<{ title: string, command: string }>
+  /** fuse only. */
+  devicePresent?: boolean
+  unmountTool?: string
+}
+
+/** What `mountDeps` reports. */
+export interface MountDeps {
+  rclone: MountDepView
+  fuse: MountDepView
+  platform: string | null
+}
+
+/** A completed rclone install. */
+export interface RcloneInstall {
+  platform: string
+  path: string
+  version: string
+  deps: MountDeps
+}
+
+/** One workspace's mount, as the settings page shows it. */
+export interface MountStatusView {
+  hostId: string
+  /** Host display name, resolved on the host so a deleted host still names itself. */
+  hostName: string
+  hostAddress: string
+  remotePath: string
+  title: string
+  state: string
+  reason: string
+  readOnly: boolean
+  /** Whether the settings currently want this workspace mounted. */
+  wanted: boolean
+}
+
+export interface MountStatus {
+  enabled: boolean
+  mounts: MountStatusView[]
+}
+
 export interface HostSettings {
+  /** Real mounts for remote workspaces; off unless the operator turned it on. */
+  mountEnabled: boolean
+  /** Seconds rclone may reuse one directory listing. */
+  mountDirCacheSeconds: number
+  /** Mount read-only while the session's file policy is `read-only`. */
+  mountReadOnlyWhenSandboxed: boolean
   hosts: HostView[]
   tagWorkspaceTitles: boolean
   rgRegistry: string
@@ -115,7 +183,11 @@ export async function readHosts(ctx: ClientFace): Promise<HostSettings> {
   const row = namespaces.find(item => item.ns === NS)
   const listed = Array.isArray(row?.value?.hosts) ? row.value.hosts : []
   // Rows saved before the switch existed omit it. Missing means off.
-  const hosts = listed.map(host => ({ ...host, loginEnv: host.loginEnv === true }))
+  const hosts = listed.map(host => ({
+    ...host,
+    loginEnv: host.loginEnv === true,
+    mount: host.mount === 'on' || host.mount === 'off' ? host.mount : 'inherit' as MountPolicy,
+  }))
   // Older host builds have no such field; tagging is their default.
   const tagWorkspaceTitles = row?.value?.tagWorkspaceTitles !== false
   const rgRegistry = typeof row?.value?.rgRegistry === 'string' ? row.value.rgRegistry : ''
@@ -127,7 +199,67 @@ export async function readHosts(ctx: ClientFace): Promise<HostSettings> {
     transferLimit(row?.value?.transferTimeoutMs, TRANSFER_TIMEOUT_MS_DEFAULT),
     TRANSFER_TIMEOUT_MS_MAX,
   )
-  return { hosts, tagWorkspaceTitles, rgRegistry, remoteRoot, transferMaxBytes, transferTimeoutMs, revision: row?.revision ?? 0 }
+  const mountEnabled = row?.value?.mountEnabled === true
+  // The host's default; must match MOUNT_DIR_CACHE_SECONDS_DEFAULT in config.ts.
+  const mountDirCacheSeconds = typeof row?.value?.mountDirCacheSeconds === 'number' ? row.value.mountDirCacheSeconds : 3
+  const mountReadOnlyWhenSandboxed = row?.value?.mountReadOnlyWhenSandboxed !== false
+  return {
+    hosts,
+    tagWorkspaceTitles,
+    rgRegistry,
+    remoteRoot,
+    transferMaxBytes,
+    transferTimeoutMs,
+    mountEnabled,
+    mountDirCacheSeconds,
+    mountReadOnlyWhenSandboxed,
+    revision: row?.revision ?? 0,
+  }
+}
+
+/** Turn real mounts for remote workspaces on or off. */
+export async function writeMountEnabled(ctx: ClientFace, enabled: boolean, revision: number): Promise<void> {
+  await ctx.remote.settings.mutate(NS, [{ op: 'set', path: ['mountEnabled'], value: enabled }], revision)
+}
+
+/** Store the rclone directory-cache lifetime, in seconds. */
+export async function writeMountDirCacheSeconds(ctx: ClientFace, seconds: number, revision: number): Promise<void> {
+  await ctx.remote.settings.mutate(NS, [{ op: 'set', path: ['mountDirCacheSeconds'], value: seconds }], revision)
+}
+
+/** Keep the mount read-only while the session is sandboxed. */
+export async function writeMountReadOnly(ctx: ClientFace, enabled: boolean, revision: number): Promise<void> {
+  await ctx.remote.settings.mutate(NS, [{ op: 'set', path: ['mountReadOnlyWhenSandboxed'], value: enabled }], revision)
+}
+
+/** Probe rclone and the kernel's FUSE support without downloading anything. */
+export async function readMountDeps(ctx: ClientFace): Promise<MountDeps> {
+  return await callHost<MountDeps>(ctx, 'mountDeps')
+}
+
+/** What each workspace's mount is doing right now. */
+export async function readMountStatus(ctx: ClientFace): Promise<MountStatus> {
+  return await callHost<MountStatus>(ctx, 'mountStatus')
+}
+
+/** Reap dead mounts and bring every workspace back. */
+export async function remountAll(ctx: ClientFace): Promise<{ recovered: number, reaped: number, failed: number, mounts: MountStatusView[] }> {
+  return await callHost(ctx, 'remountAll')
+}
+
+/** Download, verify, and cache the rclone binary, then re-probe. */
+export async function installRclone(ctx: ClientFace): Promise<RcloneInstall> {
+  return await callHost<RcloneInstall>(ctx, 'installRclone')
+}
+
+/**
+ * Install an rclone binary from a path on this machine.
+ *
+ * The offline route for a blocked or very slow download. The result reports
+ * `verified: false` because a local file has no published checksum.
+ */
+export async function installRcloneFromPath(ctx: ClientFace, path: string): Promise<RcloneInstall & { verified: false }> {
+  return await callHost<RcloneInstall & { verified: false }>(ctx, 'installRcloneFromPath', { path })
 }
 
 export async function writeTagWorkspaceTitles(ctx: ClientFace, enabled: boolean, revision: number): Promise<void> {

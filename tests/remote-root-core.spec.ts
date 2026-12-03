@@ -129,7 +129,7 @@ interface Harness {
   savedHome: string | undefined
 }
 
-async function harness(options: { sessions?: number, failPersist?: boolean, readOnlyMigrationState?: boolean, hosts?: HostConfig[] } = {}): Promise<Harness> {
+async function harness(options: { sessions?: number, failPersist?: boolean, readOnlyMigrationState?: boolean, hosts?: HostConfig[], mountEnabled?: boolean } = {}): Promise<Harness> {
   const box = await mkdtemp(join(tmpdir(), 'dsh-root-core-'))
   const oldRoot = join(box, 'old-root')
   const newRoot = join(box, 'new-root')
@@ -139,7 +139,7 @@ async function harness(options: { sessions?: number, failPersist?: boolean, read
   const liveAgents: Array<{ session?: { id?: string, header?: { cwd?: string } } }> = []
   const ctx = makeCtx({ updates, droppedSecrets, liveAgents, failPersist: options.failPersist === true })
   const registry = new FakeRegistry()
-  const config = readConfig({ hosts: options.hosts ?? [host()], deletedHosts: [], remoteRoot: oldRoot })
+  const config = readConfig({ hosts: options.hosts ?? [host()], deletedHosts: [], remoteRoot: oldRoot, mountEnabled: options.mountEnabled === true })
   const core = new Core(ctx as never, config, registry)
   core.applyRemoteRootOverride()
   // Session relocation must scan a store the test owns, never the real home.
@@ -1333,5 +1333,147 @@ test('saving a host at a new endpoint deletes its stored secret, a rename keeps 
     assert.equal(box.droppedSecrets.length, 1)
   } finally {
     await dispose(box)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// A mounted placeholder is a live remote tree, so the migration must release it
+// before it plans or copies. Otherwise `planRemoteRoot` walks the mount and
+// copies every remote byte into the new root (measured with `cp -r`), and a
+// rename would fail with `Device or resource busy`.
+// ---------------------------------------------------------------------------
+
+test('migrating the remote root releases every mount before touching the tree', async () => {
+  const box = await harness()
+  const released: string[] = []
+  const ensured: string[] = []
+  // A fake manager: only the calls the migration is required to make.
+  box.core.mounts = {
+    list: () => [{ hostId: host().id, remotePath: '/srv/app', localPath: join(box.oldRoot, 'x'), state: 'mounted', reason: '', readOnly: false, attempts: 0, lastFailureAt: 0 }],
+    ensure: async () => 'mounted',
+    release: async () => undefined,
+    releaseHost: async () => undefined,
+    releaseAll: async () => { released.push('all') },
+    reconcile: async () => ({ recovered: 0, reaped: 0, failed: 0 }),
+    coversPath: () => false,
+    invalidateHost: () => undefined,
+    onChange: () => () => undefined,
+  } as never
+  try {
+    // Register a workspace so the migration has something to move.
+    await seedWorkspace(box, '/srv/app', 1)
+    const result = await box.core.changeRemoteRoot(box.newRoot, { force: true, strategy: 'auto' })
+    assert.equal(released.length > 0, true, 'the mounts must be released before the copy')
+    assert.ok(result.status === 'changed' || result.status === 'unchanged', String(result.status))
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('a migration that stops for live sessions puts the mounts back', async () => {
+  // The restore path honours the mount setting, so it must be on for this to be
+  // observable. A migration is not the place that turns mounts on or off.
+  const box = await harness({ sessions: 1, mountEnabled: true })
+  let released = 0
+  let reconciled = 0
+  box.core.mounts = {
+    list: () => [{ hostId: host().id, remotePath: '/srv/app', localPath: join(box.oldRoot, 'x'), state: 'mounted', reason: '', readOnly: false, attempts: 0, lastFailureAt: 0 }],
+    ensure: async () => { reconciled += 1; return 'mounted' as const },
+    release: async () => undefined,
+    releaseHost: async () => undefined,
+    releaseAll: async () => { released += 1 },
+    reconcile: async () => ({ recovered: 0, reaped: 0, failed: 0 }),
+    coversPath: () => false,
+    invalidateHost: () => undefined,
+    onChange: () => () => undefined,
+  } as never
+  try {
+    await seedWorkspace(box, '/srv/app', 1)
+    const result = await box.core.changeRemoteRoot(box.newRoot, { force: false })
+    assert.equal(result.status, 'has-sessions')
+    assert.equal(released, 1, 'the mounts are released exactly once, before planning')
+    // Nothing moved, so the mounts must be brought back where they were.
+    assert.ok(reconciled > 0, 'an aborted migration must restore the mounts it released')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+// ---------------------------------------------------------------------------
+// The mount status rows carry their host's name.
+//
+// The settings page groups by host and labels each card, so a row that only had
+// a `hostId` would show a credential key where a server name belongs — and for a
+// deleted host there is no config row left to look the name up from.
+// ---------------------------------------------------------------------------
+
+test('mount status: a row names its host and address', async () => {
+  const box = await harness({ hosts: [host({ id: 'host1', name: 'dev', host: '10.0.0.5' })] })
+  try {
+    await seedWorkspace(box, '/srv/app')
+    const [row] = box.core.mountStatusViews()
+    assert.equal(row?.hostId, 'host1')
+    // The configured name, not the id, and the address the operator recognizes.
+    assert.equal(row?.hostName, 'dev')
+    assert.equal(row?.hostAddress, '10.0.0.5')
+    assert.equal(row?.remotePath, '/srv/app')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('mount status: an unnamed host falls back to its address', async () => {
+  const box = await harness({ hosts: [host({ id: 'host1', name: '', host: '10.0.0.5' })] })
+  try {
+    await seedWorkspace(box, '/srv/app')
+    const [row] = box.core.mountStatusViews()
+    // `hostTag` is the sidebar's rule: a nameless row is labelled by its address.
+    assert.equal(row?.hostName, '10.0.0.5')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('mount status: a deleted host still names itself from its tombstone', async () => {
+  const box = await harness()
+  try {
+    await seedWorkspace(box, '/srv/app')
+    // The host is gone from the live list; only the tombstone remembers it.
+    ;(box.core as unknown as { config: { hosts: unknown[], deletedHosts: unknown[] } }).config.hosts = []
+    ;(box.core as unknown as { config: { hosts: unknown[], deletedHosts: unknown[] } }).config.deletedHosts = [
+      { host: host({ id: 'host1', name: 'old-dev', host: '10.0.0.9' }), deletedAt: '2026-01-01' },
+    ]
+    const [row] = box.core.mountStatusViews()
+    assert.equal(row?.hostName, 'old-dev', 'a removed host keeps its name')
+    assert.equal(row?.hostAddress, '10.0.0.9')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('mount status: a workspace whose host vanished entirely reports the id', async () => {
+  const box = await harness()
+  try {
+    await seedWorkspace(box, '/srv/app')
+    ;(box.core as unknown as { config: { hosts: unknown[], deletedHosts: unknown[] } }).config.hosts = []
+    ;(box.core as unknown as { config: { hosts: unknown[], deletedHosts: unknown[] } }).config.deletedHosts = []
+    const [row] = box.core.mountStatusViews()
+    // Nothing names it: show the id rather than an empty cell.
+    assert.equal(row?.hostName, 'host1')
+    assert.equal(row?.hostAddress, '')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
   }
 })

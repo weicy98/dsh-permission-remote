@@ -2,6 +2,22 @@ import Schema from '@deepseek-ai/schemastery'
 import { createVolatile, isVolatile, updateVolatile, type Volatile } from '@deepseek-ai/cosmokit'
 import { isValidHostId } from './router.ts'
 
+/**
+ * Default rclone directory-cache lifetime, in seconds.
+ *
+ * Measured on a real mount: this value is the delay before a listing shows an
+ * entry created elsewhere on the host (3s → 3022 ms), and nothing else. The cost
+ * of `ls` is the same at 1s and at 60s, because the SFTP round trip happens per
+ * listing regardless — the cache only decides whether an entry that already
+ * exists is visible yet. 3s keeps a file tree or a Git panel responsive without
+ * making the operator wait a full ten seconds after a remote command created a
+ * file.
+ */
+export const MOUNT_DIR_CACHE_SECONDS_DEFAULT = 3
+
+/** Largest accepted rclone directory-cache lifetime, in seconds. */
+export const MOUNT_DIR_CACHE_SECONDS_MAX = 300
+
 /** Default ceiling for one transfer: 1 GiB. A one-time approval can lift it. */
 export const TRANSFER_MAX_BYTES_DEFAULT = 1024 * 1024 * 1024
 
@@ -48,6 +64,21 @@ const Host = Schema.object({
    * command and discards their output. Off keeps the sshd session environment.
    */
   loginEnv: Schema.boolean().default(false),
+  /**
+   * Whether this host's workspaces are mounted onto their local placeholders.
+   *
+   * Three states, not two:
+   * - `inherit` (default) follows the global `mountEnabled` switch, so an
+   *   existing install keeps behaving exactly as before this field existed;
+   * - `on` mounts even when the global switch is off;
+   * - `off` never mounts, which is what an operator wants for a flaky or
+   *   metered host while keeping the feature on elsewhere.
+   */
+  mount: Schema.union([
+    Schema.const('inherit').required(),
+    Schema.const('on').required(),
+    Schema.const('off').required(),
+  ]).default('inherit'),
 })
 
 const DeletedHost = Schema.object({
@@ -84,6 +115,32 @@ export const Config = Schema.object({
    */
   remoteRoot: Schema.string().default('').volatile(),
   /**
+   * Mount each remote workspace onto its local placeholder with rclone+FUSE.
+   *
+   * Off by default: the mount is a real local directory, so every consumer the
+   * plugin does not patch (the left file list, `@` completion, third-party
+   * plugins that call `node:fs`) sees the remote tree instead of an empty
+   * placeholder. It also makes the placeholder writable from this machine
+   * without going through the remote sandbox, which is why it is opt-in.
+   */
+  mountEnabled: Schema.boolean().default(false).volatile(),
+  /**
+   * How long rclone may serve a directory listing from its own cache, in
+   * seconds.
+   *
+   * MEASURED: this is exactly the delay before a file created elsewhere on the
+   * host shows up in a local listing (3 s → 3022 ms), and nothing else — the cost
+   * of a listing is the same at 1 s and at 60 s. There is no early invalidation:
+   * the plugin's own writes go over SFTP, not through the mount, and SFTP has no
+   * change notification, so the cache can only expire.
+   */
+  mountDirCacheSeconds: Schema.natural().min(1).max(300).default(3).volatile(),
+  /**
+   * Mount read-only while the session's file policy is `read-only`, so the
+   * mount cannot become a local write channel around the remote sandbox.
+   */
+  mountReadOnlyWhenSandboxed: Schema.boolean().default(true).volatile(),
+  /**
    * Byte ceiling for one chat upload, `ssh_upload`, `ssh_download`, or `ssh_copy`.
    * `0` means no byte ceiling. Ops transfers above the ceiling ask for a
    * one-time approval instead of failing outright. The copy is still bound by
@@ -118,6 +175,23 @@ export interface HostConfig {
    * `true` only when the operator turned Bash startup files on for this host.
    */
   loginEnv?: boolean
+  /**
+   * Per-host mount override. Absent on rows saved before the field existed,
+   * which means `inherit` — the global setting decides.
+   */
+  mount?: MountPolicy
+}
+
+/** `inherit` follows the global switch; `on`/`off` override it for one host. */
+export type MountPolicy = 'inherit' | 'on' | 'off'
+
+/** Resolve one host's mount policy against the global switch. */
+export function hostMountEnabled(policy: MountPolicy | undefined, globalEnabled: boolean): boolean {
+  switch (policy) {
+    case 'on': return true
+    case 'off': return false
+    default: return globalEnabled
+  }
 }
 
 /** Hosts saved before `opsPolicy` existed are treated as `ask`. */
@@ -162,6 +236,12 @@ export interface PluginConfig {
   readonly transferMaxBytes: number
   /** Abort deadline for one transfer in milliseconds; `0` means unlimited. */
   readonly transferTimeoutMs: number
+  /** Mount remote workspaces onto their local placeholders (rclone + FUSE). */
+  readonly mountEnabled: boolean
+  /** Seconds rclone may reuse one directory listing. */
+  readonly mountDirCacheSeconds: number
+  /** Mount read-only while the session's file policy is `read-only`. */
+  readonly mountReadOnlyWhenSandboxed: boolean
 }
 
 type HostRef = Volatile<unknown>
@@ -216,6 +296,12 @@ export function readConfig(raw: unknown): PluginConfig {
   const rootDefault = typeof record.remoteRoot === 'string' ? record.remoteRoot : ''
   const bytesRef = refOf(record.transferMaxBytes)
   const bytesDefault = typeof record.transferMaxBytes === 'number' ? record.transferMaxBytes : TRANSFER_MAX_BYTES_DEFAULT
+  const mountEnabledRef = refOf(record.mountEnabled)
+  const mountEnabledDefault = record.mountEnabled === true
+  const mountCacheRef = refOf(record.mountDirCacheSeconds)
+  const mountCacheDefault = typeof record.mountDirCacheSeconds === 'number' ? record.mountDirCacheSeconds : MOUNT_DIR_CACHE_SECONDS_DEFAULT
+  const mountReadOnlyRef = refOf(record.mountReadOnlyWhenSandboxed)
+  const mountReadOnlyDefault = record.mountReadOnlyWhenSandboxed !== false
   const timeoutRef = refOf(record.transferTimeoutMs)
   const timeoutDefault = typeof record.transferTimeoutMs === 'number' ? record.transferTimeoutMs : TRANSFER_TIMEOUT_MS_DEFAULT
   const parsed = Config({
@@ -228,6 +314,9 @@ export function readConfig(raw: unknown): PluginConfig {
     remoteRoot: rootRef !== undefined ? String(rootRef.get() ?? '') : rootDefault,
     transferMaxBytes: bytesRef !== undefined ? Number(bytesRef.get() ?? 0) : bytesDefault,
     transferTimeoutMs: timeoutRef !== undefined ? Number(timeoutRef.get() ?? 0) : timeoutDefault,
+    mountEnabled: mountEnabledRef !== undefined ? mountEnabledRef.get() === true : mountEnabledDefault,
+    mountDirCacheSeconds: mountCacheRef !== undefined ? Number(mountCacheRef.get() ?? mountCacheDefault) : mountCacheDefault,
+    mountReadOnlyWhenSandboxed: mountReadOnlyRef !== undefined ? mountReadOnlyRef.get() !== false : mountReadOnlyDefault,
   }) as unknown as { hosts?: unknown, deletedHosts?: unknown, maxConnections?: number }
   const maxConnections = parsed.maxConnections ?? 4
   const tag = tagRef === undefined ? (): boolean => tagDefault : (): boolean => tagRef.get() !== false
@@ -243,13 +332,39 @@ export function readConfig(raw: unknown): PluginConfig {
     TRANSFER_TIMEOUT_MS_MAX,
     normalizeTransferLimit(timeoutRef === undefined ? timeoutDefault : timeoutRef.get(), TRANSFER_TIMEOUT_MS_DEFAULT),
   )
+  const mountEnabled = (): boolean =>
+    mountEnabledRef === undefined ? mountEnabledDefault : mountEnabledRef.get() === true
+  const mountDirCacheSeconds = (): number => normalizeMountCacheSeconds(
+    mountCacheRef === undefined ? mountCacheDefault : mountCacheRef.get(),
+    MOUNT_DIR_CACHE_SECONDS_DEFAULT,
+  )
+  const mountReadOnlyWhenSandboxed = (): boolean =>
+    mountReadOnlyRef === undefined ? mountReadOnlyDefault : mountReadOnlyRef.get() !== false
   const ref = hostRef ?? parsed.hosts
   // `Config()` returns volatile wrappers for volatile fields even when the
   // input was a plain array, so prefer the parsed reference when present.
   const deletedRowRef = deletedRef ?? refOf(parsed.deletedHosts)
   const deletedRows = copyDeletedRows(deletedRowRef !== undefined ? deletedRowRef.get() : record.deletedHosts) ?? []
-  if (isHostRef(ref)) return viewConfig(ref, maxConnections, tag, registry, root, rootRef, deletedRowRef, deletedRows, transferMaxBytes, transferTimeoutMs)
-  return { hosts: asHostArray(ref), deletedHosts: deletedRows, maxConnections, tagWorkspaceTitles: tagDefault, rgRegistry: registry(), remoteRoot: root(), transferMaxBytes: transferMaxBytes(), transferTimeoutMs: transferTimeoutMs() }
+  if (isHostRef(ref)) {
+    return viewConfig(ref, maxConnections, tag, registry, root, rootRef, deletedRowRef, deletedRows, transferMaxBytes, transferTimeoutMs, {
+      mountEnabled,
+      mountDirCacheSeconds,
+      mountReadOnlyWhenSandboxed,
+    })
+  }
+  return {
+    hosts: asHostArray(ref),
+    deletedHosts: deletedRows,
+    maxConnections,
+    tagWorkspaceTitles: tagDefault,
+    rgRegistry: registry(),
+    remoteRoot: root(),
+    transferMaxBytes: transferMaxBytes(),
+    transferTimeoutMs: transferTimeoutMs(),
+    mountEnabled: mountEnabled(),
+    mountDirCacheSeconds: mountDirCacheSeconds(),
+    mountReadOnlyWhenSandboxed: mountReadOnlyWhenSandboxed(),
+  }
 }
 
 /**
@@ -257,6 +372,18 @@ export function readConfig(raw: unknown): PluginConfig {
  * sentinel, so it must survive; a negative, fractional, or non-numeric value
  * falls back to the default instead of silently disabling a guard.
  */
+/**
+ * A directory-cache lifetime as a bounded positive integer.
+ *
+ * Zero is not a valid value: rclone treats `0` as "no caching at all", which
+ * defeats the purpose, and the schema's `.min(1)` would not survive a value
+ * written by an older build or edited by hand.
+ */
+export function normalizeMountCacheSeconds(value: unknown, fallback = MOUNT_DIR_CACHE_SECONDS_DEFAULT): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return fallback
+  return Math.min(MOUNT_DIR_CACHE_SECONDS_MAX, Math.floor(value))
+}
+
 export function normalizeTransferLimit(value: unknown, fallback = 0): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return fallback
   return Math.floor(value)
@@ -277,6 +404,7 @@ function viewConfig(
   deletedRows: DeletedHost[],
   transferMaxBytes: () => number,
   transferTimeoutMs: () => number,
+  mount: { mountEnabled: () => boolean, mountDirCacheSeconds: () => number, mountReadOnlyWhenSandboxed: () => boolean },
 ): PluginConfig {
   return {
     get hosts() {
@@ -311,6 +439,15 @@ function viewConfig(
     },
     get transferTimeoutMs() {
       return transferTimeoutMs()
+    },
+    get mountEnabled() {
+      return mount.mountEnabled()
+    },
+    get mountDirCacheSeconds() {
+      return mount.mountDirCacheSeconds()
+    },
+    get mountReadOnlyWhenSandboxed() {
+      return mount.mountReadOnlyWhenSandboxed()
     },
     set remoteRoot(value: string) {
       // A read-only config (no volatile ref) cannot persist a new root; the
@@ -350,6 +487,9 @@ export function normalizeHostRow(raw: unknown): HostConfig {
   if (raw.opsPolicy !== undefined && raw.opsPolicy !== 'ask' && raw.opsPolicy !== 'trust' && raw.opsPolicy !== 'deny') {
     throw new Error(`imported host ${id} has an unknown ops policy: ${JSON.stringify(raw.opsPolicy)}`)
   }
+  if (raw.mount !== undefined && raw.mount !== 'inherit' && raw.mount !== 'on' && raw.mount !== 'off') {
+    throw new Error(`imported host ${id} has an unknown mount policy: ${JSON.stringify(raw.mount)}`)
+  }
   // The schema owns every remaining default. Schemastery keeps keys it does not
   // declare, so the row is rebuilt from the declared fields only: a foreign file
   // must not smuggle extra keys into the config. The compiler checks this list
@@ -374,6 +514,9 @@ export function normalizeHostRow(raw: unknown): HostConfig {
     fingerprint: parsed.fingerprint,
     opsPolicy: parsed.opsPolicy,
     loginEnv: parsed.loginEnv,
+    // Rebuilt from the declared fields only, like every other column here: a
+    // foreign file must not smuggle extra keys into the config.
+    mount: parsed.mount,
   }
 }
 
@@ -405,7 +548,7 @@ export interface HostConfigImport {
   present: ReadonlyArray<ReadonlySet<string>>
 }
 
-const HOST_PATCH_FIELDS = ['name', 'host', 'port', 'username', 'auth', 'privateKeyPath', 'fingerprint', 'opsPolicy', 'loginEnv'] as const
+const HOST_PATCH_FIELDS = ['name', 'host', 'port', 'username', 'auth', 'privateKeyPath', 'fingerprint', 'opsPolicy', 'loginEnv', 'mount'] as const
 
 function presentHostFields(raw: unknown): ReadonlySet<string> {
   if (!isRecord(raw)) return new Set()
