@@ -938,6 +938,7 @@ test('a transport failure is reported as such, not as a missing file', async () 
 
 test('a mounted workspace delivers the placeholder path without copying', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-present-mount-'))
+  const previous = process.env.DSH_SSH_REMOTE_ROOT
   try {
     process.env.DSH_SSH_REMOTE_ROOT = root
     const mapping = mapRemoteToLocal('host1', '/srv/app')!
@@ -967,12 +968,15 @@ test('a mounted workspace delivers the placeholder path without copying', async 
     // Nothing was transferred: a mounted delivery is a reference.
     assert.equal(reads, 0, 'a mounted delivery must not read the remote file')
   } finally {
+    if (previous === undefined) delete process.env.DSH_SSH_REMOTE_ROOT
+    else process.env.DSH_SSH_REMOTE_ROOT = previous
     await rm(root, { recursive: true, force: true })
   }
 })
 
 test('a mounted delivery still refuses a file over the ceiling', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-present-mount-'))
+  const previous = process.env.DSH_SSH_REMOTE_ROOT
   try {
     process.env.DSH_SSH_REMOTE_ROOT = root
     const mapping = mapRemoteToLocal('host1', '/srv/app')!
@@ -989,12 +993,15 @@ test('a mounted delivery still refuses a file over the ceiling', async () => {
       /over the .*10|too large|exceeds/i,
     )
   } finally {
+    if (previous === undefined) delete process.env.DSH_SSH_REMOTE_ROOT
+    else process.env.DSH_SSH_REMOTE_ROOT = previous
     await rm(root, { recursive: true, force: true })
   }
 })
 
 test('an unmounted delivery still copies, because the placeholder is empty', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-present-nomount-'))
+  const previous = process.env.DSH_SSH_REMOTE_ROOT
   try {
     process.env.DSH_SSH_REMOTE_ROOT = root
     const mapping = mapRemoteToLocal('host1', '/srv/app')!
@@ -1015,6 +1022,172 @@ test('an unmounted delivery still copies, because the placeholder is empty', asy
     assert.equal(reads, 1, 'without a mount the bytes must be copied')
     assert.ok(staged[0]!.path.startsWith(cache.root))
   } finally {
+    if (previous === undefined) delete process.env.DSH_SSH_REMOTE_ROOT
+    else process.env.DSH_SSH_REMOTE_ROOT = previous
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// clearStagedUnder: what a mount switch may withdraw, and what it must not.
+// ---------------------------------------------------------------------------
+
+test('clearStagedUnder: removes only the copies this plugin staged, and prunes their directories', async () => {
+  const { clearStagedUnder } = await import('../src/execute.ts')
+  const root = await mkdtemp(join(tmpdir(), 'dsh-clear-under-'))
+  const previous = process.env.DSH_SSH_REMOTE_ROOT
+  try {
+    process.env.DSH_SSH_REMOTE_ROOT = root
+    const mapping = mapRemoteToLocal('host1', '/srv/app')!
+    const sessionRoute: RemoteRoute = { ...route, remoteCwd: '/srv/app', placeholderCwd: mapping }
+    const api = {
+      pool: {
+        sftpAttrs: async () => ({ type: 'file', size: 5 }),
+        sftpRead: async () => Buffer.from('hello'),
+      } as unknown as SshPool,
+      hostOf: () => host,
+      secretOf: async () => ({}),
+      statusOf: async () => status,
+      resolveMode: async () => 'read-only' as const,
+    } satisfies ToolHost
+
+    // A degraded delivery (no cache) writes its copy into the placeholder.
+    await stagePresentFiles(api, sessionRoute, [{ path: 'a/b/report.pdf' }], {}, { maxBytes: 0 })
+    // Something the operator put there must survive.
+    await mkdir(join(mapping, 'mine'), { recursive: true })
+    await writeFile(join(mapping, 'mine', 'notes.txt'), 'mine')
+
+    const removed = await clearStagedUnder(mapping)
+    assert.equal(removed, 1, 'one staged copy withdrawn')
+    // The empty parents it created are pruned: a mountpoint with an empty
+    // subdirectory still counts as non-empty to rclone.
+    assert.equal(existsSync(join(mapping, 'a')), false, 'empty parents pruned')
+    assert.equal(existsSync(join(mapping, 'mine', 'notes.txt')), true, "a user's file is untouched")
+  } finally {
+    if (previous === undefined) delete process.env.DSH_SSH_REMOTE_ROOT
+    else process.env.DSH_SSH_REMOTE_ROOT = previous
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('clearStagedUnder: reports zero when nothing of ours is there', async () => {
+  const { clearStagedUnder } = await import('../src/execute.ts')
+  const root = await mkdtemp(join(tmpdir(), 'dsh-clear-none-'))
+  try {
+    assert.equal(await clearStagedUnder(root), 0)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// P0-1: a mounted delivery's path is the REMOTE file. A failed batch must not
+// remove it, which the rollback did for every staged entry with reused=false.
+// ---------------------------------------------------------------------------
+
+test('a failed mounted batch does not delete the remote file it already named', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-p01-'))
+  const previous = process.env.DSH_SSH_REMOTE_ROOT
+  try {
+    process.env.DSH_SSH_REMOTE_ROOT = root
+    const mapping = mapRemoteToLocal('host1', '/srv/app')!
+    const sessionRoute: RemoteRoute = { ...route, remoteCwd: '/srv/app', placeholderCwd: mapping }
+    // The mount makes this a real local file; its bytes ARE the remote bytes.
+    await mkdir(mapping, { recursive: true })
+    await writeFile(join(mapping, 'real.txt'), 'REMOTE-CONTENT')
+    const api = {
+      pool: {
+        sftpAttrs: async (_host: unknown, _secret: unknown, target: string) =>
+          target.endsWith('real.txt') ? { type: 'file', size: 14 } : undefined,
+      } as unknown as SshPool,
+      hostOf: () => host,
+      secretOf: async () => ({}),
+      statusOf: async () => status,
+      resolveMode: async () => 'read-only' as const,
+    } satisfies ToolHost
+
+    // The second file does not exist, so the batch throws after the first was staged.
+    await assert.rejects(
+      () => stagePresentFiles(api, sessionRoute, [{ path: 'real.txt' }, { path: 'missing.txt' }], {}, {
+        maxBytes: 0,
+        mounted: true,
+      }),
+      /missing\.txt/,
+    )
+    // The whole point: the remote file survives the rollback.
+    assert.equal(existsSync(join(mapping, 'real.txt')), true, 'the rollback deleted the remote file')
+  } finally {
+    if (previous === undefined) delete process.env.DSH_SSH_REMOTE_ROOT
+    else process.env.DSH_SSH_REMOTE_ROOT = previous
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a failed batch still withdraws the copy it wrote itself', async () => {
+  // The same rollback must keep working for a path the batch DID create: the fix
+  // is a narrower condition, not a disabled cleanup.
+  const root = await mkdtemp(join(tmpdir(), 'dsh-p01b-'))
+  const previous = process.env.DSH_SSH_REMOTE_ROOT
+  try {
+    process.env.DSH_SSH_REMOTE_ROOT = root
+    const mapping = mapRemoteToLocal('host1', '/srv/app')!
+    const sessionRoute: RemoteRoute = { ...route, remoteCwd: '/srv/app', placeholderCwd: mapping }
+    const api = {
+      pool: {
+        // Both exist remotely, so both are staged; the third fails.
+        sftpAttrs: async (_h: unknown, _s: unknown, target: string) =>
+          target.endsWith('missing.txt') ? undefined : { type: 'file', size: 5 },
+        sftpRead: async () => Buffer.from('hello'),
+      } as unknown as SshPool,
+      hostOf: () => host,
+      secretOf: async () => ({}),
+      statusOf: async () => status,
+      resolveMode: async () => 'read-only' as const,
+    } satisfies ToolHost
+    await assert.rejects(
+      () => stagePresentFiles(api, sessionRoute, [{ path: 'a.txt' }, { path: 'missing.txt' }], {}, { maxBytes: 0 }),
+      /missing\.txt/,
+    )
+    // No cache, so the copy landed in the placeholder and must be gone.
+    assert.equal(existsSync(join(mapping, 'a.txt')), false, 'a copy this batch wrote must be withdrawn')
+  } finally {
+    if (previous === undefined) delete process.env.DSH_SSH_REMOTE_ROOT
+    else process.env.DSH_SSH_REMOTE_ROOT = previous
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a mounted delivery of a file outside the workspace writes real bytes there', async () => {
+  // P0-2: `toModelPath` sends an outside path to a different placeholder tree
+  // that the mount does not cover, so naming it delivered a path that did not
+  // exist locally and the card could not open it.
+  const root = await mkdtemp(join(tmpdir(), 'dsh-p02-'))
+  const previous = process.env.DSH_SSH_REMOTE_ROOT
+  try {
+    process.env.DSH_SSH_REMOTE_ROOT = root
+    const mapping = mapRemoteToLocal('host1', '/srv/app')!
+    const sessionRoute: RemoteRoute = { ...route, remoteCwd: '/srv/app', placeholderCwd: mapping }
+    const api = {
+      pool: {
+        sftpAttrs: async () => ({ type: 'file', size: 5 }),
+        sftpRead: async () => Buffer.from('hello'),
+      } as unknown as SshPool,
+      hostOf: () => host,
+      secretOf: async () => ({}),
+      statusOf: async () => status,
+      resolveMode: async () => 'read-only' as const,
+    } satisfies ToolHost
+    const staged = await stagePresentFiles(api, sessionRoute, [{ path: '/etc/hosts' }], {}, {
+      maxBytes: 0,
+      mounted: true,
+    })
+    const delivered = staged[0]!
+    assert.equal(existsSync(delivered.path), true, 'the delivered path must exist locally')
+    assert.equal(await readFile(delivered.path, 'utf8'), 'hello', 'and hold the remote bytes')
+    assert.equal(delivered.wroteCopy, true, 'it is a real copy, not a reference')
+  } finally {
+    if (previous === undefined) delete process.env.DSH_SSH_REMOTE_ROOT
+    else process.env.DSH_SSH_REMOTE_ROOT = previous
     await rm(root, { recursive: true, force: true })
   }
 })

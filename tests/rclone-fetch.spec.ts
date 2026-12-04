@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { join, posix } from 'node:path'
 import test from 'node:test'
 import { deflateRawSync } from 'node:zlib'
 
 import {
+  RCLONE_DOWNLOAD_HOST,
   binaryFromArchive,
   binaryMatchesPlatform,
   cacheRcloneBinary,
@@ -29,23 +31,60 @@ import {
  * local file headers + stored / deflate 数据，正好是 `readZip` 支持的形状。
  */
 function buildZip(entries: ReadonlyArray<{ name: string, data: Buffer, deflate?: boolean }>): Buffer {
-  const chunks: Buffer[] = []
+  // A spec-compliant archive: local headers, a central directory, and an EOCD.
+  // The previous version wrote only local headers, so it was a dialect only
+  // `readZip` understood — the fixture validated the reader against itself and
+  // `unzip -t` rejected the file. This output is accepted by the system unzip.
+  const locals: Buffer[] = []
+  const centrals: Buffer[] = []
+  let offset = 0
   for (const entry of entries) {
-    const nameBytes = Buffer.from(entry.name, 'utf8')
-    const raw = entry.deflate === true ? deflateRawSync(entry.data) : entry.data
+    const name = Buffer.from(entry.name, 'utf8')
     const method = entry.deflate === true ? 8 : 0
-    const header = Buffer.alloc(30)
-    header.writeUInt32LE(0x04034b50, 0)
-    header.writeUInt16LE(20, 4)
-    header.writeUInt16LE(0, 6)
-    header.writeUInt16LE(method, 8)
-    header.writeUInt32LE(raw.length, 18)
-    header.writeUInt32LE(entry.data.length, 22)
-    header.writeUInt16LE(nameBytes.length, 26)
-    header.writeUInt16LE(0, 28)
-    chunks.push(header, nameBytes, raw)
+    const raw = entry.deflate === true ? deflateRawSync(entry.data) : entry.data
+    const crc = crc32(entry.data)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(method, 8)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(raw.length, 18)
+    local.writeUInt32LE(entry.data.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    locals.push(local, name, raw)
+
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(method, 10)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(raw.length, 20)
+    central.writeUInt32LE(entry.data.length, 24)
+    central.writeUInt16LE(name.length, 28)
+    central.writeUInt32LE(offset, 42)
+    centrals.push(central, name)
+    offset += 30 + name.length + raw.length
   }
-  return Buffer.concat(chunks)
+  const directory = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(directory.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, directory, eocd])
+}
+
+/** CRC-32, which a ZIP header requires and the old fixture left as zero. */
+function crc32(input: Buffer): number {
+  let crc = 0xffffffff
+  for (const byte of input) {
+    let value = (crc ^ byte) & 0xff
+    for (let bit = 0; bit < 8; bit += 1) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
+    crc = (crc >>> 8) ^ value
+  }
+  return (crc ^ 0xffffffff) >>> 0
 }
 
 /** Leading bytes of a Linux ELF header, enough for `binaryMatchesPlatform`. */
@@ -163,8 +202,11 @@ test('readZip: stored and deflated entries both round-trip', () => {
 })
 
 test('readZip: stops cleanly at a truncated archive', () => {
-  const zip = buildZip([{ name: 'a/rclone', data: ELF }])
-  const entries = readZip(zip.subarray(0, zip.length - 4))
+  const zip = buildZip([{ name: 'rclone-v1.76.0-linux-amd64/rclone', data: ELF }])
+  // Cut inside the local entry, not at the end: the trailer is the central
+  // directory now, so trimming it would leave a complete local entry behind.
+  const localHeaderLength = 30 + Buffer.byteLength('rclone-v1.76.0-linux-amd64/rclone')
+  const entries = readZip(zip.subarray(0, localHeaderLength + 2))
   // A partial entry is dropped rather than returned short.
   assert.equal(entries.length, 0)
 })
@@ -442,7 +484,15 @@ test('installRcloneFromFile: validates, copies into the cache, and says it is un
     const binary = Buffer.concat([ELF, Buffer.alloc(64, 4)])
     await writeFile(src, binary)
     const env = { ...process.env, DSH_HOME: home }
-    const result = await installRcloneFromFile(src, { env, platform: 'linux-amd64' })
+    // A bare ELF header does not run, so the install now proves it does. The
+    // probe is injected: spawning a real rclone is not what this test is about.
+    let probed = ''
+    const result = await installRcloneFromFile(src, {
+      env,
+      platform: 'linux-amd64',
+      probe: async path => { probed = path; return 'rclone v1.76.0' },
+    })
+    assert.notEqual(probed, '', 'the candidate must be run before it is cached')
     assert.equal(result.platform, 'linux-amd64')
     assert.equal(result.verified, false, 'a local file has no published digest and must say so')
     assert.equal(result.path, rcloneCachePath('linux-amd64', env))
@@ -556,7 +606,11 @@ test('installRcloneFromFile: a real ELF is cached and reported unverified', asyn
     const env = { ...process.env, DSH_HOME: home }
     const binary = join(home, 'rclone')
     await writeFile(binary, Buffer.concat([ELF, Buffer.alloc(256, 7)]))
-    const result = await installRcloneFromFile(binary, { platform: 'linux-amd64', env })
+    const result = await installRcloneFromFile(binary, {
+      platform: 'linux-amd64',
+      env,
+      probe: async () => 'rclone v1.76.0',
+    })
     // `verified: false` is the contract: a local path has no published digest,
     // and the caller must not present it as a verified download.
     assert.equal(result.verified, false)
@@ -577,4 +631,292 @@ test('installRcloneFromFile: requires an absolute path', async () => {
     () => installRcloneFromFile('', { platform: 'linux-amd64' }),
     /required/,
   )
+})
+
+
+test('installRcloneFromFile: refuses a file that does not run as rclone', async () => {
+  const { installRcloneFromFile, rcloneCachePath } = await import('../src/rclone-fetch.ts')
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-local-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    // A real ELF header, so the platform check passes — `/bin/true` has exactly
+    // that. Only running it can tell them apart.
+    const file = join(home, 'looks-like-rclone')
+    await writeFile(file, Buffer.concat([ELF, Buffer.alloc(256, 3)]))
+    await assert.rejects(
+      () => installRcloneFromFile(file, { platform: 'linux-amd64', env, probe: async () => '' }),
+      /does not run as rclone/,
+    )
+    // Nothing may land in the cache from a refused install.
+    await assert.rejects(() => stat(rcloneCachePath('linux-amd64', env)))
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('installRcloneFromFile: the real binary is refused, because it is not rclone', async () => {
+  // `/bin/true` is ELF64 with the same magic, which is exactly the hole the
+  // magic-only check left open. This asserts the end-to-end behaviour with the
+  // real probe, no stub.
+  const { installRcloneFromFile } = await import('../src/rclone-fetch.ts')
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-local-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    const exists = await stat('/bin/true').then(() => true, () => false)
+    if (!exists) return
+    await assert.rejects(
+      () => installRcloneFromFile('/bin/true', { platform: 'linux-amd64', env }),
+      /does not run as rclone/,
+    )
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('fetchRcloneBinary: a verified archive holding a non-executable is refused', async () => {
+  // The checksum covers the ARCHIVE; what gets executed is a member of it. These
+  // used to be unrelated: deleting the platform check on this path left every
+  // test green, so a digest-clean archive of text could be installed as rclone.
+  const {
+    fetchRcloneBinary, rcloneChecksumUrl, rcloneVersionedArchiveUrl,
+  } = await import('../src/rclone-fetch.ts')
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-dl-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    // A `rclone` member that is text, not a platform executable.
+    const archive = buildZip([
+      { name: 'rclone-v1.76.0-linux-amd64/rclone', data: Buffer.from('not an executable at all'), deflate: true },
+    ])
+    const archiveName = posix.basename(rcloneVersionedArchiveUrl('linux-amd64', 'v1.76.0'))
+    const digest = createHash('sha256').update(archive).digest('hex')
+    const sums = `${digest}  ${archiveName}\n`
+    const byUrl = new Map<string, Buffer>([
+      [`${RCLONE_DOWNLOAD_HOST}/version.txt`, Buffer.from('v1.76.0\n')],
+      [rcloneChecksumUrl('v1.76.0'), Buffer.from(sums)],
+      [rcloneVersionedArchiveUrl('linux-amd64', 'v1.76.0'), archive],
+    ])
+    const fetchImpl = (async (input: string | URL) => {
+      const body = byUrl.get(String(input))
+      if (body === undefined) return new Response('missing', { status: 404 })
+      return new Response(new Uint8Array(body), { status: 200 })
+    }) as unknown as typeof fetch
+    await assert.rejects(
+      () => fetchRcloneBinary({ env, platform: 'linux-amd64', fetchImpl }),
+      /does not hold a linux-amd64 executable/,
+    )
+    // And nothing was cached from the refused install.
+    await assert.rejects(() => stat(rcloneCachePath('linux-amd64', env)))
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('fetchRcloneBinary: an oversized stream is cut off instead of buffered whole', async () => {
+  // `arrayBuffer()` buffers the entire body before any size check, so a server
+  // that omits or lies about `content-length` can exhaust memory. The ceiling
+  // must be enforced while reading. The stub reports a stream far larger than
+  // the cap and records whether the reader stopped early.
+  const { fetchRcloneBinary } = await import('../src/rclone-fetch.ts')
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-cap-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    const CHUNK = 64 * 1024
+    let produced = 0
+    let cancelled = false
+    const fetchImpl = (async (input: string | URL) => {
+      const url = String(input)
+      if (!url.endsWith('/version.txt')) return new Response('missing', { status: 404 })
+      // No content-length: the header cannot be trusted to bound this.
+      const body = new ReadableStream({
+        pull(controller) {
+          if (cancelled) return
+          produced += CHUNK
+          // 20 MiB, far over the 1 MiB checksum cap.
+          if (produced > 20 * 1024 * 1024) { controller.close(); return }
+          controller.enqueue(new Uint8Array(CHUNK))
+        },
+        cancel() { cancelled = true },
+      })
+      // A ReadableStream is a valid body; the DOM typing disagrees with the
+      // Node one here, so the whole fetch stub is cast at the boundary.
+      return new Response(body as never, { status: 200 })
+    }) as unknown as typeof fetch
+    await assert.rejects(() => fetchRcloneBinary({ env, platform: 'linux-amd64', fetchImpl }))
+    // The read must stop near the cap, not after the whole 20 MiB.
+    assert.ok(produced < 4 * 1024 * 1024, `buffered ${produced} bytes; the cap did not stop the read`)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('fetchBounded: a redirect is followed, so a CDN change does not break the install', async () => {
+  // Refusing every redirect (`redirect: 'error'`) sounded stricter but would
+  // break every user the day the download host starts redirecting. Following is
+  // safe because the landed URL is checked against the host instead.
+  const { fetchRcloneBinary } = await import('../src/rclone-fetch.ts')
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-redirect-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    const seen: Array<string> = []
+    const fetchImpl = (async (_input: string | URL, init?: { redirect?: string }) => {
+      seen.push(String(init?.redirect ?? 'default'))
+      return new Response('v1.76.0\n', { status: 200 })
+    }) as unknown as typeof fetch
+    await fetchRcloneBinary({ env, platform: 'linux-amd64', fetchImpl }).catch(() => undefined)
+    assert.ok(seen.length > 0, 'the request reached fetch')
+    assert.ok(
+      seen.every(value => value === 'follow'),
+      `redirects are followed and then host-checked, saw: ${seen.join(', ')}`,
+    )
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+// What counts as "this file is rclone"
+// ---------------------------------------------------------------------------
+
+test('installRcloneFromFile: a program that merely exits 0 is not rclone', async () => {
+  const { installRcloneFromFile, rcloneCachePath } = await import('../src/rclone-fetch.ts')
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-banner-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    const file = join(home, 'looks-like-rclone')
+    await writeFile(file, Buffer.concat([ELF, Buffer.alloc(256, 5)]))
+    // `/bin/echo version` prints "version" and exits 0. Requiring only "some
+    // output" accepted that; the banner check must reject it.
+    await assert.rejects(
+      () => installRcloneFromFile(file, { platform: 'linux-amd64', env, probe: async () => 'version' }),
+      /does not run as rclone/,
+    )
+    await assert.rejects(() => stat(rcloneCachePath('linux-amd64', env)))
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('installRcloneFromFile: a real banner but an unsupported version is refused', async () => {
+  const { installRcloneFromFile, RCLONE_MIN_VERSION } = await import('../src/rclone-fetch.ts')
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-old-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    const file = join(home, 'rclone')
+    await writeFile(file, Buffer.concat([ELF, Buffer.alloc(256, 6)]))
+    // Below the floor: the plugin needs a newer rclone, and the install used to
+    // report success and leave the failure to a later probe.
+    await assert.rejects(
+      () => installRcloneFromFile(file, { platform: 'linux-amd64', env, probe: async () => 'rclone v1.10.0' }),
+      new RegExp(`older than the ${RCLONE_MIN_VERSION}`),
+    )
+    // At the floor it installs.
+    const result = await installRcloneFromFile(file, {
+      platform: 'linux-amd64',
+      env,
+      probe: async () => `rclone v${RCLONE_MIN_VERSION}`,
+    })
+    assert.equal(result.verified, false)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('installRcloneFromFile: the banner may omit the v, as older builds do', async () => {
+  const { installRcloneFromFile } = await import('../src/rclone-fetch.ts')
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-nov-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    const file = join(home, 'rclone')
+    await writeFile(file, Buffer.concat([ELF, Buffer.alloc(64, 7)]))
+    const result = await installRcloneFromFile(file, {
+      platform: 'linux-amd64',
+      env,
+      probe: async () => 'rclone 1.76.0',
+    })
+    assert.equal(result.platform, 'linux-amd64')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('fetchBounded: a redirect off the download host is refused', async () => {
+  // Redirects are followed so a CDN change does not break the installer, but the
+  // landed URL must still be the rclone host.
+  const { fetchRcloneBinary, isDownloadHostUrl } = await import('../src/rclone-fetch.ts')
+  assert.equal(isDownloadHostUrl('https://downloads.rclone.org/v1.76.0/x.zip'), true)
+  assert.equal(isDownloadHostUrl('https://evil.example/v1.76.0/x.zip'), false)
+  assert.equal(isDownloadHostUrl('http://downloads.rclone.org/x'), false, 'the scheme is pinned too')
+  assert.equal(isDownloadHostUrl('not a url'), false)
+
+  const home = await mkdtemp(join(tmpdir(), 'dsh-rclone-jump-'))
+  try {
+    const env = { ...process.env, DSH_HOME: home }
+    const fetchImpl = (async () => {
+      const response = new Response('v1.76.0\n', { status: 200 })
+      // fetch() reports the FINAL url on the response; emulate a cross-host jump.
+      Object.defineProperty(response, 'url', { value: 'https://evil.example/x.zip' })
+      return response
+    }) as unknown as typeof fetch
+    await assert.rejects(
+      () => fetchRcloneBinary({ env, platform: 'linux-amd64', fetchImpl }),
+      /redirected off/,
+    )
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Guards the review found had no test of their own
+// ---------------------------------------------------------------------------
+
+test('verifyArchive: a digest with an invalid tail is refused, not silently truncated', async () => {
+  const { verifyArchive } = await import('../src/rclone-fetch.ts')
+  const archive = Buffer.from('payload')
+  const good = createHash('sha256').update(archive).digest('hex')
+  // These all used to be accepted: `Buffer.from(hex, 'hex')` stops at the first
+  // invalid pair, so a trailing `zz` or space still decoded to the good digest.
+  for (const bad of [`${good}zz`, `${good} `, good.slice(0, 62), ` ${good}`]) {
+    assert.throws(
+      () => verifyArchive(archive, bad),
+      /not a sha256 hex string/,
+      `accepted ${JSON.stringify(bad)}`,
+    )
+  }
+  // A well-formed digest still works, or the check would be useless.
+  assert.doesNotThrow(() => verifyArchive(archive, good))
+  assert.doesNotThrow(() => verifyArchive(archive, good.toUpperCase()), 'hex case is not significant')
+})
+
+test('binaryFromArchive: the release directory wins over a decoy with the same basename', async () => {
+  const { binaryFromArchive } = await import('../src/rclone-fetch.ts')
+  const elf = Buffer.concat([ELF, Buffer.alloc(64, 9)])
+  // The published layout nests the binary at `<release>/rclone`. Picking the
+  // first entry whose basename is `rclone` would take the docs decoy, and the
+  // checksum only covers the archive — so the executed member would be unvetted.
+  const decoyFirst = buildZip([
+    { name: 'docs/rclone', data: Buffer.from('documentation, not a program') },
+    { name: 'rclone-v1.76.0-linux-amd64/rclone', data: elf },
+  ], )
+  assert.deepEqual(binaryFromArchive(decoyFirst), elf, 'the release member must win')
+
+  const decoyOnly = buildZip([{ name: 'docs/rclone', data: Buffer.from('docs') }])
+  // With no release member it still returns the decoy: that is what the platform
+  // check downstream is for, and returning nothing would hide the archive shape.
+  assert.deepEqual(binaryFromArchive(decoyOnly), Buffer.from('docs'))
+})
+
+test('compareRcloneVersion: a pre-release sorts below its release', async () => {
+  const { compareRcloneVersion, rcloneVersionSupported } = await import('../src/rclone-fetch.ts')
+  // The release/pre split is what fixes this. The per-segment rule read the extra
+  // `beta` segment as "newer", which let a pre-release clear the version floor.
+  assert.equal(compareRcloneVersion('1.60.0-beta', '1.60.0'), -1)
+  assert.equal(compareRcloneVersion('1.60.0', '1.60.0-beta'), 1)
+  assert.equal(compareRcloneVersion('1.60.0-beta', '1.60.0-beta'), 0)
+  assert.equal(compareRcloneVersion('1.60.0-beta', '1.60.0-alpha'), 1, 'pre-releases compare as text')
+  // A missing release segment is a zero, not a version difference.
+  assert.equal(compareRcloneVersion('1.60', '1.60.0'), 0)
+  assert.equal(compareRcloneVersion('1.61', '1.60.9'), 1)
+  // A pre-release of the floor version must NOT count as supported.
+  assert.equal(rcloneVersionSupported('1.60.0-beta'), false)
+  assert.equal(rcloneVersionSupported('1.76.0'), true)
 })

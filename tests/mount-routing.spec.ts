@@ -36,7 +36,7 @@ test('a remote read goes to SFTP, never to a local file', async () => {
   }
 })
 
-test('stat and lstat ask the host for attributes', async () => {
+test('stat asks the host for attributes', async () => {
   const harness = createHarness()
   try {
     harness.setFile('/srv/app/a.ts', 'remote bytes')
@@ -44,8 +44,24 @@ test('stat and lstat ask the host for attributes', async () => {
     const target = await harness.fs.resolve(absolutePlaceholder('/srv/app/a.ts'), {})
     harness.reset()
     await harness.fs.stat(target, undefined)
+    // Asserted per call, not "any pool path": a broken route still leaves the
+    // other call's path in the buffer, which made the old test always pass.
+    assert.ok(harness.poolPaths.length > 0, 'stat reached the host')
+    assert.ok(harness.poolPaths.every(p => p.startsWith('/srv/app')), 'and named the remote file')
+  } finally {
+    harness.remove()
+  }
+})
+
+test('lstat asks the host for attributes', async () => {
+  const harness = createHarness()
+  try {
+    harness.setFile('/srv/app/a.ts', 'remote bytes')
+    harness.setDir('/srv/app', [{ name: 'a.ts', type: 'file', size: 12 }])
+    harness.reset()
     await harness.fs.lstat(absolutePlaceholder('/srv/app/a.ts'), {}, undefined)
-    assert.ok(harness.poolPaths.length > 0, 'attributes come from the host')
+    assert.ok(harness.poolPaths.includes('/srv/app/a.ts'), 'lstat reached the host for this path')
+    assert.deepEqual(harness.localReadCalls, [])
   } finally {
     harness.remove()
   }

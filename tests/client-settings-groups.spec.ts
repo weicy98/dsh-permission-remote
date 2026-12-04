@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
 
 /**
@@ -144,22 +145,30 @@ test('mount state: the summary counts every workspace that is not up', () => {
 })
 
 test('mount state: the summary arithmetic is right', () => {
-  // Mirrors the helper; the client module needs a browser to import.
-  const summarise = (rows: ReadonlyArray<{ wanted: boolean, state: string }>): string => {
-    const wanted = rows.filter(row => row.wanted)
-    const mounted = wanted.filter(row => row.state === 'mounted').length
-    const pending = wanted.length - mounted
-    if (pending > 0) return `pending ${pending} ${mounted}/${wanted.length}`
-    if (wanted.length === 0) return 'off'
-    return `${mounted}/${wanted.length}`
-  }
-  assert.equal(summarise([{ wanted: true, state: 'absent' }]), 'pending 1 0/1', 'a never-mounted row still counts')
-  assert.equal(summarise([{ wanted: true, state: 'mounting' }]), 'pending 1 0/1', 'a mounting row counts too')
-  assert.equal(summarise([{ wanted: true, state: 'failed' }]), 'pending 1 0/1')
-  assert.equal(summarise([{ wanted: true, state: 'mounted' }, { wanted: true, state: 'mounted' }]), '2/2')
-  assert.equal(summarise([{ wanted: true, state: 'mounted' }, { wanted: true, state: 'failed' }]), 'pending 1 1/2')
-  assert.equal(summarise([{ wanted: false, state: 'absent' }]), 'off', 'all-off is not 0/0')
-  assert.equal(summarise([]), 'off')
+  // The helper is EXECUTED from the source, not re-implemented here. A copy in
+  // the test only proves the copy is consistent, so breaking the production
+  // helper still passed. The client module needs a browser to import, so the
+  // function body is evaluated directly.
+  const source = JSX.slice(JSX.indexOf('export function mountBarSummary'))
+  const body = source.slice(0, source.indexOf('\n}\n') + 3)
+  assert.ok(body.includes('wanted.length - mounted'), 'the evaluated helper is the real one')
+  // The body carries TypeScript annotations, so strip them before evaluating it
+  // as JavaScript. `test-gate.mjs` runs these specs with type transform on, but
+  // `new Function` needs plain JS.
+  // `stripTypeScriptTypes` expects a module-level declaration, so the `export`
+  // stays and the result is evaluated with the export stripped afterwards.
+  const plain = stripTypeScriptTypes(body, { mode: 'strip' })
+  const factory = new Function(`${plain.replace('export function', 'return function')}`)()
+  const t = (key: string): string => key
+  const summarise = (rows: ReadonlyArray<{ wanted: boolean, state: string }>): string => factory(t, rows)
+
+  assert.match(summarise([{ wanted: true, state: 'absent' }]), /mountBarPending 1 · 0\/1/, 'a never-mounted row still counts')
+  assert.match(summarise([{ wanted: true, state: 'mounting' }]), /mountBarPending 1 · 0\/1/, 'a mounting row counts too')
+  assert.match(summarise([{ wanted: true, state: 'failed' }]), /mountBarPending 1 · 0\/1/)
+  assert.match(summarise([{ wanted: true, state: 'mounted' }, { wanted: true, state: 'mounted' }]), /^2\/2/)
+  assert.match(summarise([{ wanted: true, state: 'mounted' }, { wanted: true, state: 'failed' }]), /mountBarPending 1 · 1\/2/)
+  assert.equal(summarise([{ wanted: false, state: 'absent' }]), 'mountStateOffByPolicy', 'all-off is not 0/0')
+  assert.equal(summarise([]), 'mountStateOffByPolicy')
 })
 
 test('mount state: the badge and dot are toned by state', () => {

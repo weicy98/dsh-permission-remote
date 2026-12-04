@@ -44,7 +44,7 @@ function mountStateLabel(t: (key: string) => string, state: string): string {
  * "5/6 已挂载" when healthy, and the failing count first when not: the operator
  * needs to know there is something to look at before reading any row.
  */
-function mountBarSummary(t: (key: string) => string, rows: readonly MountStatusView[]): string {
+export function mountBarSummary(t: (key: string) => string, rows: readonly MountStatusView[]): string {
   const wanted = rows.filter(row => row.wanted)
   const mounted = wanted.filter(row => row.state === 'mounted').length
   // Everything the settings want mounted but that is not up. A `failed` row is

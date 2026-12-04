@@ -99,8 +99,9 @@ export interface MountManagerDeps {
   /**
    * How long to wait after a failed mount before trying again, in milliseconds.
    *
-   * Defaults to 30 s, matching the health-check cadence: an operator who fixes
-   * the cause (installs rclone, frees the mountpoint) waits at most one tick.
+   * Defaults to 30 s. It is not tied to the health-check cadence (two minutes):
+   * an operator who fixes the cause can press "Remount all" to retry at once,
+   * and a failing workspace does not need to be re-probed more often than this.
    */
   readonly retryCooldownMs?: number
   /**
@@ -178,10 +179,20 @@ export interface MountManager {
 /**
  * Minimum gap between mount attempts for one workspace after a failure.
  *
- * Matches the health-check cadence, so an operator who fixes the cause waits at
- * most one tick rather than the full cooldown for an unrelated reason.
+ * Independent of the health-check cadence, which is two minutes: a fixed
+ * cooldown means a workspace that keeps failing is retried at a predictable
+ * rate whether or not a sweep happens to land in between.
  */
 const RETRY_COOLDOWN_MS = 30_000
+
+/**
+ * Deadline for one rclone mount attempt.
+ *
+ * Comfortably longer than `--daemon-wait 20s` (the handshake) so a slow but
+ * healthy link is not killed, and far shorter than the network's own timeout so
+ * a scheduled check cannot hang on an unreachable host.
+ */
+export const MOUNT_TIMEOUT_MS = 60_000
 
 /**
  * Directory-cache lifetime used when the caller supplies none.
@@ -189,7 +200,7 @@ const RETRY_COOLDOWN_MS = 30_000
  * Mirrors `config.ts`'s default; kept local so this module has no import cycle
  * with the plugin config.
  */
-const MOUNT_DIR_CACHE_SECONDS_FALLBACK = 3
+export const MOUNT_DIR_CACHE_SECONDS_FALLBACK = 3
 
 /** Marker in a failed record's reason once automatic recovery gave up. */
 export const MOUNT_GAVE_UP = 'automatic remount gave up'
@@ -387,11 +398,29 @@ export function createMountManager(deps: MountManagerDeps): MountManager {
       const current = records.get(keyOf(hostId, remotePath))
       // Already up. Adopt it unless the required write mode changed: a session
       // that became read-only must not keep a writable mount.
-      if (current === undefined || current.readOnly === wantedReadOnly) {
+      //
+      // With no record this process did not create it, so its write mode is
+      // unknown. Record it as read-only: that is what the mount is assumed to
+      // be for safety, and it matches the direction every other unknown here
+      // resolves in. Claiming `wantedReadOnly` would record a writable mount as
+      // read-only, which the mismatch check would then never correct.
+      if (current === undefined) {
+        // This process did not create the mount, so its write mode is UNKNOWN.
+        // Whatever the record is set to, nothing has proven the kernel is
+        // enforcing it — so both directions must remount rather than adopt:
+        //   · wanted writable — adopting could hand a read-only mount to a
+        //     session that needs to write;
+        //   · wanted read-only — adopting a writable mount silently keeps the
+        //     write channel the setting exists to close. Recording
+        //     `readOnly: true` here (an earlier version did) made the record
+        //     claim a guarantee nothing had applied.
+        await (deps.unmount ?? unmountPath)(localPath).catch(() => undefined)
+      } else if (current.readOnly === wantedReadOnly) {
         transition({ hostId, remotePath, localPath, state: 'mounted', reason: '', readOnly: wantedReadOnly }, 0)
         return 'mounted'
+      } else {
+        await (deps.unmount ?? unmountPath)(localPath).catch(() => undefined)
       }
-      await unmountPath(localPath).catch(() => undefined)
     }
 
     const host = deps.hostOf(hostId)
@@ -510,8 +539,14 @@ export function buildMountArgv(
   localPath: string,
   configPath: string,
   logFile: string,
-  /** Seconds rclone may reuse one directory listing. */
-  dirCacheSeconds = 10,
+  /**
+   * Seconds rclone may reuse one directory listing.
+   *
+   * The default matches `MOUNT_DIR_CACHE_SECONDS_DEFAULT` (3). It used to say 10,
+   * which no caller ever used — the call site always passes a value — but it made
+   * the readme look correct and hid the mismatch from anyone reading this file.
+   */
+  dirCacheSeconds = MOUNT_DIR_CACHE_SECONDS_FALLBACK,
   /** Mount read-only, so a sandboxed session cannot write through it. */
   readOnly = false,
 ): string[] {
@@ -547,6 +582,9 @@ export function buildMountArgv(
     '--log-file', logFile,
     // SFTP cannot watch a directory, but polling keeps long-lived listings live.
     '--sftp-idle-timeout', '5m',
+    // Bound the TCP/SSH handshake itself, so an unreachable host fails inside
+    // the deadline above instead of reaching it.
+    '--contimeout', '20s',
     // A read-only session must not get a writable local view of the remote.
     ...readOnly ? ['--read-only'] : [],
   ]
@@ -712,8 +750,54 @@ export async function obscureWithRclone(binary: string, password: string): Promi
   })
 }
 
+/**
+ * How long one host's scanned keys are reused.
+ *
+ * A host key does not rotate minute to minute, and every mount used to pay for
+ * its own `ssh-keyscan` — six workspaces on one host meant six scans of the same
+ * sshd. Five minutes is short enough that a rotation is picked up by the next
+ * reconcile and long enough that a burst of mounts costs one scan. A stale
+ * entry cannot authenticate anything: `fingerprintMatches` still has to accept
+ * the key against the row, so a rotated key simply fails the mount.
+ */
+const KEYSCAN_TTL_MS = 5 * 60_000
+
+const keyscanCache = new Map<string, { at: number, keys: string }>()
+
+/** Drop every cached scan; a test or a settings change may call this. */
+export function clearKeyscanCache(): void {
+  keyscanCache.clear()
+}
+
+/**
+ * Scan once per host:port per {@link KEYSCAN_TTL_MS}.
+ *
+ * Split from {@link scanHostKeys} so the cache can be exercised without a live
+ * sshd. Only a real answer is remembered: caching a failure would keep a host
+ * unmountable for the whole TTL after one transient scan error.
+ */
+export async function scanHostKeysCached(
+  host: string,
+  port: number,
+  scanner: (host: string, port: number) => Promise<string>,
+  now: () => number = Date.now,
+): Promise<string> {
+  const key = `${host}\u0000${port}`
+  const at = now()
+  const cached = keyscanCache.get(key)
+  if (cached !== undefined && at - cached.at < KEYSCAN_TTL_MS) return cached.keys
+  const keys = await scanner(host, port)
+  if (keys.trim().length > 0) keyscanCache.set(key, { at, keys })
+  return keys
+}
+
 /** `ssh-keyscan` output for one host, or a rejection when it says nothing. */
-async function scanHostKeys(host: string, port: number): Promise<string> {
+export async function scanHostKeys(host: string, port: number, now: () => number = Date.now): Promise<string> {
+  return await scanHostKeysCached(host, port, runKeyscan, now)
+}
+
+/** The real `ssh-keyscan` call behind {@link scanHostKeys}. */
+async function runKeyscan(host: string, port: number): Promise<string> {
   const { execFile } = await import('node:child_process')
   return await new Promise<string>((resolve, reject) => {
     execFile('ssh-keyscan', ['-p', String(port), '-T', '5', host], { timeout: 15_000 }, (error, stdout) => {
@@ -758,6 +842,7 @@ export async function spawnMountProcess(
   argv: readonly string[],
   logFile: string,
   signal?: AbortSignal,
+  timeoutMs = MOUNT_TIMEOUT_MS,
 ): Promise<{ code: number | null, stderr: string }> {
   const { open } = await import('node:fs/promises')
   const handle = await open(logFile, 'w')
@@ -769,8 +854,21 @@ export async function spawnMountProcess(
         windowsHide: true,
         signal,
       })
-      child.on('error', reject)
-      child.on('exit', code => resolve({ code, stderr: '' }))
+      // MEASURED: `--daemon-wait` only bounds rclone's own handshake. Against an
+      // unreachable host the parent process was still alive after 300 s, so the
+      // wait needs its own deadline — otherwise a scheduled health check blocks
+      // on a dead host for as long as the network does.
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // Already gone.
+        }
+        reject(new Error(`rclone mount did not settle within ${timeoutMs} ms`))
+      }, timeoutMs)
+      const settle = (): void => { clearTimeout(timer) }
+      child.on('error', error => { settle(); reject(error) })
+      child.on('exit', code => { settle(); resolve({ code, stderr: '' }) })
     })
   } finally {
     await handle.close().catch(() => undefined)

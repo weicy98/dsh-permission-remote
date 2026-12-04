@@ -1,6 +1,6 @@
 # 设计：用真实挂载替换「假占位目录」驱动的一切
 
-**状态**：设计文档，未实现。
+**状态**：已实现并发布（0.23.0）。本文保留设计与取舍记录；文中每一处「实施后修正」标出了与初版设计分叉的地方。
 **前置**：`~/.dsh/remote-mount/`（rclone + FUSE 工具，已在本机实测通过：git status / log / diff / add / commit 全通）。
 **目标**：把插件里**因为本地目录是空的**才存在的缓存、暂存、探针、carve-out 全部换成以真实挂载为前提的实现。
 
@@ -242,7 +242,7 @@ interface MountManager {
 | --- | --- | --- |
 | **沙箱旁路** | `read-only` 会话里，模型用 `bash` 写不了，但任何能写本机的进程可以直接写挂载点 | 挂载只读挂载（`--read-only`）当会话是 `read-only`；`workspace-write` 时保留可写 |
 | ~~**`present` 卡片指向活文件**~~ | **不是风险。** 上游 `present` 的契约就是交付一个文件路径，卡片按路径打开，本来就是「当前内容」。快照的冻结是插件为绕过空目录加的一层，去掉它是**回归上游语义**，不是改变语义 | 无对策——去掉即可 |
-| **断线后挂载僵死** | rclone 崩溃后路径仍报 `Transport endpoint is not connected` | **已实现自愈**：30 秒一次 `mountpoint` 探测；失效则 `fusermount -u` 清掉 stale 条目再重挂，最多 3 次后标记 `automatic remount gave up` 并停止，避免重挂风暴。实测 `kill -9` rclone 后 `status` 仍报 `mounted`（内存状态），一次 `reconcile` 即恢复且文件可读 |
+| **断线后挂载僵死** | rclone 崩溃后路径仍报 `Transport endpoint is not connected` | **已实现自愈**：120 秒一次 `mountpoint` 探测（单次挂载尝试上限 60 秒，二者不重叠）；失效则 `fusermount -u` 清掉 stale 条目再重挂，最多 3 次后标记 `automatic remount gave up` 并停止，避免重挂风暴。实测 `kill -9` rclone 后 `status` 仍报 `mounted`（内存状态），一次 `reconcile` 即恢复且文件可读 |
 | **重启不自动恢复** | FUSE 挂载不持久 | 已有 `remount-all.py`；插件加载时按 workspace 列表 `ensure` |
 | **主机指纹绕过** | 用户手搓 rclone 配置可能不做校验 | 只允许插件自己管理挂载；文档明确不推荐手工挂 |
 
@@ -282,7 +282,7 @@ interface MountManager {
 
 1. 挂载开启后，`git status` / `git diff <file>` / `git log` 在远端工作区可用（含 diff **内容**，这是纯路由做不到的）。
 2. 会话 `write` 在 `read-only` 档位仍被拒绝（沙箱没被挂载旁路）。
-3. 拔网线后 30 秒内，挂载状态变为 `failed`，文件工具回退到 SFTP 且不挂起。
+3. 拔网线后 180 秒内（120 秒巡检 + 60 秒单次超时），挂载状态变为 `failed`，文件工具回退到 SFTP 且不挂起。实测：子进程超时后即判失败，未出现挂起。
 4. 重启 DSH 后，已注册工作区自动 `ensure` 挂载。
 5. `mount.enabled = false` 时，行为与当前版本逐项等价（现有测试全绿）。
 6. `remoteRoot` 迁移后，旧挂载已释放、新挂载已建立、旧快照仍可打开。

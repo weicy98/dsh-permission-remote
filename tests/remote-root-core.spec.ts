@@ -88,6 +88,8 @@ function makeCtx(options: {
   failPersist?: boolean
   infos?: string[]
   warns?: string[]
+  /** Replaces the policy seam so a test can answer per session. */
+  resolveMode?: (request: { session?: { header?: { cwd?: string } } }) => { mode: string }
 }) {
   return {
     logger: {
@@ -107,7 +109,7 @@ function makeCtx(options: {
       modifyRecord: async () => undefined,
       deleteRecord: async (key: unknown) => { options.droppedSecrets.push(key) },
     },
-    sandboxPolicy: { resolve: () => ({ mode: 'read-only' }) },
+    sandboxPolicy: { resolve: (request?: { session?: { header?: { cwd?: string } } }) => options.resolveMode === undefined ? { mode: 'read-only' } : options.resolveMode(request ?? {}) },
     tools: { get: () => undefined, register: () => () => undefined },
     get: (service: string) => service === 'agents' ? { list: () => options.liveAgents } : undefined,
     on: () => () => undefined,
@@ -129,7 +131,7 @@ interface Harness {
   savedHome: string | undefined
 }
 
-async function harness(options: { sessions?: number, failPersist?: boolean, readOnlyMigrationState?: boolean, hosts?: HostConfig[], mountEnabled?: boolean } = {}): Promise<Harness> {
+async function harness(options: { sessions?: number, failPersist?: boolean, readOnlyMigrationState?: boolean, hosts?: HostConfig[], mountEnabled?: boolean, resolveMode?: (request: { session?: { header?: { cwd?: string } } }) => { mode: string } } = {}): Promise<Harness> {
   const box = await mkdtemp(join(tmpdir(), 'dsh-root-core-'))
   const oldRoot = join(box, 'old-root')
   const newRoot = join(box, 'new-root')
@@ -137,7 +139,7 @@ async function harness(options: { sessions?: number, failPersist?: boolean, read
   const updates: Array<Record<string, unknown>> = []
   const droppedSecrets: unknown[] = []
   const liveAgents: Array<{ session?: { id?: string, header?: { cwd?: string } } }> = []
-  const ctx = makeCtx({ updates, droppedSecrets, liveAgents, failPersist: options.failPersist === true })
+  const ctx = makeCtx({ updates, droppedSecrets, liveAgents, failPersist: options.failPersist === true, resolveMode: options.resolveMode })
   const registry = new FakeRegistry()
   const config = readConfig({ hosts: options.hosts ?? [host()], deletedHosts: [], remoteRoot: oldRoot, mountEnabled: options.mountEnabled === true })
   const core = new Core(ctx as never, config, registry)
@@ -1476,4 +1478,198 @@ test('mount status: a workspace whose host vanished entirely reports the id', as
     if (box.savedHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = box.savedHome
   }
+})
+
+test('mount status: the state comes from the mount record, not a constant', async () => {
+  const box = await harness({ mountEnabled: true })
+  try {
+    await seedWorkspace(box, '/srv/app')
+    // A manager with one real record, so `absent` cannot be the only answer.
+    box.core.mounts = {
+      list: () => [{
+        hostId: 'host1', remotePath: '/srv/app', localPath: '/x',
+        state: 'failed', reason: 'the placeholder was not empty',
+        readOnly: true, attempts: 2, lastFailureAt: 0,
+      }],
+      coversPath: () => false,
+    } as never
+    const [row] = box.core.mountStatusViews()
+    // These three were all constants before: any `state`, `reason`, or
+    // `readOnly` mutation survived.
+    assert.equal(row?.state, 'failed')
+    assert.equal(row?.reason, 'the placeholder was not empty')
+    assert.equal(row?.readOnly, true)
+    assert.equal(row?.wanted, true, 'wanted follows the mount setting')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('mount status: an unmounted workspace reports absent with no reason', async () => {
+  const box = await harness({ mountEnabled: true })
+  try {
+    await seedWorkspace(box, '/srv/app')
+    const [row] = box.core.mountStatusViews()
+    assert.equal(row?.state, 'absent', 'no record is absent, not failed')
+    assert.equal(row?.reason, '')
+    assert.equal(row?.readOnly, false)
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+// ---------------------------------------------------------------------------
+// The read-only decision, which the review found was silently always-on.
+//
+// The old code passed a `{ header: { cwd } }` stand-in to `sandboxPolicy.resolve`,
+// whose projection service reads `session.snapshotEvents()`; that threw, the
+// catch returned `read-only`, and every workspace with a session mounted
+// read-only even under danger-full-access. No test covered the decision at all.
+// ---------------------------------------------------------------------------
+
+test('mount read-only: a danger-full-access session gets a writable mount', async () => {
+  const box = await harness({
+    mountEnabled: true,
+    // The seam throws for anything that is not a real Session, exactly like the
+    // upstream projection service.
+    resolveMode: request => {
+      const session = request.session as { snapshotEvents?: () => unknown, header?: { cwd?: string } } | undefined
+      if (session === undefined) return { mode: 'workspace-write' }
+      if (typeof session.snapshotEvents !== 'function') throw new TypeError('session.snapshotEvents is not a function')
+      return { mode: 'danger-full-access' }
+    },
+  })
+  try {
+    // A real Session object is what `liveSession` finds through the agent list.
+    // The cwd a session records is the LOCAL placeholder path the model sees,
+    // which is what `routeByCwd` resolves.
+    const local = mapRemoteToLocal('host1', '/srv/app')!
+    box.liveAgents.push({ session: { id: 's1', header: { cwd: local }, snapshotEvents: () => [] } as never })
+    box.core.rememberSessionEvent('s1', { type: 'working-directory/change', data: { cwd: local } })
+    assert.equal(box.core.mountShouldBeReadOnly('host1', '/srv/app'), false, 'a full-access session must be writable')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('mount read-only: a sandboxed session in the workspace forces read-only', async () => {
+  const box = await harness({
+    mountEnabled: true,
+    resolveMode: request => {
+      const session = request.session as { snapshotEvents?: () => unknown } | undefined
+      if (session === undefined) return { mode: 'danger-full-access' }
+      if (typeof session.snapshotEvents !== 'function') throw new TypeError('session.snapshotEvents is not a function')
+      return { mode: 'read-only' }
+    },
+  })
+  try {
+    const local = mapRemoteToLocal('host1', '/srv/app')!
+    box.liveAgents.push({ session: { id: 's1', header: { cwd: local }, snapshotEvents: () => [] } as never })
+    box.core.rememberSessionEvent('s1', { type: 'working-directory/change', data: { cwd: local } })
+    assert.equal(box.core.mountShouldBeReadOnly('host1', '/srv/app'), true)
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('mount read-only: a session whose object is gone fails closed', async () => {
+  const box = await harness({
+    mountEnabled: true,
+    // If the code ever reaches the seam without a real Session, this throws.
+    resolveMode: request => {
+      const session = request.session as { snapshotEvents?: () => unknown } | undefined
+      if (session === undefined || typeof session.snapshotEvents !== 'function') {
+        throw new TypeError('session.snapshotEvents is not a function')
+      }
+      return { mode: 'danger-full-access' }
+    },
+  })
+  try {
+    // A cwd is recorded, but no live agent carries that session id.
+    box.core.rememberSessionEvent('gone', { type: 'working-directory/change', data: { cwd: mapRemoteToLocal('host1', '/srv/app')! } })
+    assert.equal(box.core.mountShouldBeReadOnly('host1', '/srv/app'), true, 'an unresolvable session is treated as sandboxed')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('mount read-only: no session in the workspace uses the standing mode', async () => {
+  const box = await harness({ mountEnabled: true, resolveMode: () => ({ mode: 'danger-full-access' }) })
+  try {
+    assert.equal(box.core.mountShouldBeReadOnly('host1', '/srv/app'), false)
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('mount read-only: the setting turns the whole rule off', async () => {
+  const box = await harness({ mountEnabled: true, resolveMode: () => ({ mode: 'read-only' }) })
+  try {
+    // The switch is a schema field the settings service writes. The instance
+    // field is reachable from the test only because there is no public setter;
+    // writing it here mirrors what the settings service does on a mutate.
+    const internals = box.core as unknown as { config: Record<string, unknown> }
+    internals.config = { ...internals.config, mountReadOnlyWhenSandboxed: false }
+    assert.equal(box.core.mountShouldBeReadOnly('host1', '/srv/app'), false, 'the switch wins')
+  } finally {
+    await rm(box.box, { recursive: true, force: true })
+    if (box.savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = box.savedHome
+  }
+})
+
+test('serialSweep: a tick during a running sweep is dropped, not stacked', async () => {
+  const { serialSweep } = await import('../src/index.ts')
+  let started = 0
+  let release: (() => void) | null = null
+  const errors: unknown[] = []
+  const tick = serialSweep(async () => {
+    started += 1
+    // Hold the sweep open so the next tick lands mid-flight.
+    await new Promise<void>(resolve => { release = resolve })
+  }, error => errors.push(error))
+
+  tick()
+  tick()
+  tick()
+  // Three ticks, one run: `setInterval` keeps its clock regardless of the work.
+  assert.equal(started, 1)
+  release!()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  // After it settles another tick is allowed again.
+  tick()
+  assert.equal(started, 2)
+  release!()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(errors, [])
+})
+
+test('serialSweep: a failed sweep reports once and frees the next tick', async () => {
+  const { serialSweep } = await import('../src/index.ts')
+  const errors: unknown[] = []
+  let runs = 0
+  const tick = serialSweep(async () => {
+    runs += 1
+    throw new Error('sweep exploded')
+  }, error => errors.push(error))
+  tick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  // The guard must clear on failure too, or one bad sweep stops all checking.
+  tick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(runs, 2, 'a failure must not wedge the guard')
+  assert.equal(errors.length, 2)
+  assert.match(String(errors[0]), /sweep exploded/)
 })

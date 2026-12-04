@@ -40,6 +40,7 @@ import {
 } from './probe.ts'
 import { rgPlatformOf } from './rg-fetch.ts'
 import { mapRemoteToLocal, resolveRemotePath, toModelPath, workspaceBinding, type RemoteRoute } from './router.ts'
+import { remotePathInside } from './workspaces.ts'
 import { HARD_MAX_BYTES, type PendingSnapshot, type PresentCache } from './present-cache.ts'
 import { loginEnvApply } from './login-env.ts'
 import { shJoin } from './shell-quote.ts'
@@ -550,6 +551,15 @@ export interface StagedFile {
   /** True when these exact bytes were already staged, so nothing was rewritten. */
   readonly reused: boolean
   /**
+   * Whether the path is a copy THIS batch wrote and may therefore delete.
+   *
+   * It is false for a mounted delivery, whose `path` is the remote file seen
+   * through the mount: `rm` on it deletes the user's data. A rollback must only
+   * withdraw work the batch itself created, so the decision is recorded here
+   * rather than inferred from `reused`.
+   */
+  readonly wroteCopy: boolean
+  /**
    * The remote absolute path the copy came from.
    *
    * The caller hands the official tool {@link path} but has to give the model
@@ -731,7 +741,12 @@ export async function stagePresentFiles(
       // twice would waste a transfer and create two temps for the same bytes.
       if (seen.has(remotePath)) continue
       seen.add(remotePath)
-      if (mounted) {
+      // A mount covers the workspace root only. A file outside it has no local
+      // copy, so `toModelPath` would hand the card a path that does not exist.
+      // Those deliveries fall through to the copy path below, which writes real
+      // bytes where the model is told to look.
+      const canReference = mounted && remotePathInside(route.remoteCwd, remotePath)
+      if (canReference) {
         // Confirm on the remote that this is a regular file of an acceptable
         // size, then name its placeholder. The size check still uses the
         // remote stat: a mount that dropped would otherwise let the check pass
@@ -745,6 +760,9 @@ export async function stagePresentFiles(
           bytes: info.size,
           hash: undefined,
           reused: false,
+          // Nothing was written: this path is the remote file through the
+          // mount, so a rollback must never `rm` it.
+          wroteCopy: false,
           remotePath,
         })
         continue
@@ -778,6 +796,9 @@ export async function stagePresentFiles(
         bytes: ref.bytes,
         hash: ref.hash,
         reused: ref.reused,
+        // A snapshot is this batch's own copy; a reused one belongs to an
+        // earlier delivery and `reused` already keeps it.
+        wroteCopy: true,
         remotePath: item.remotePath,
       })
     }
@@ -795,9 +816,14 @@ export async function stagePresentFiles(
     // snapshot belongs to a card from an earlier delivery, so it stays.
     // `created` already removes a file this batch published for the first
     // time, including one a later file in the same batch reused.
-    await Promise.all([...staged.values()].filter(entry => entry.reused !== true).map(async entry => {
-      await rm(entry.path, { force: true }).catch(() => undefined)
-    }))
+    await Promise.all([...staged.values()]
+      // `reused` means an earlier delivery owns the bytes; `wroteCopy` is what
+      // makes the file this batch's to delete. A mounted delivery has neither,
+      // and removing its `path` would delete the remote file.
+      .filter(entry => entry.reused !== true && entry.wroteCopy)
+      .map(async entry => {
+        await rm(entry.path, { force: true }).catch(() => undefined)
+      }))
     throw error
   }
   // Rebuild in request order. `staged` is keyed by remote path, so a request
@@ -1024,6 +1050,8 @@ async function writePlaceholder(
     bytes: item.data.length,
     hash: createHash('sha256').update(item.data).digest('hex'),
     reused: false,
+    // This batch wrote the placeholder copy, so it may remove it again.
+    wroteCopy: true,
     remotePath: item.remotePath,
   }
 }

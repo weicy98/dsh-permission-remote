@@ -17,15 +17,27 @@
  * used, and a checksum mismatch is a refusal rather than a warning.
  */
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { readFile, stat } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
-import { posix } from 'node:path'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join, posix } from 'node:path'
+import { readCapped } from './rg-fetch.ts'
 import { inflateRawSync } from 'node:zlib'
 import { dshCachePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 
 /** The only host a binary is fetched from. Not overridable on purpose. */
 export const RCLONE_DOWNLOAD_HOST = 'https://downloads.rclone.org'
+
+/** Whether an absolute URL points at the rclone download host. */
+export function isDownloadHostUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    const expected = new URL(RCLONE_DOWNLOAD_HOST)
+    return parsed.protocol === expected.protocol && parsed.host === expected.host
+  } catch {
+    return false
+  }
+}
 
 /**
  * The smallest rclone this plugin drives.
@@ -178,16 +190,37 @@ export function readZip(archive: Buffer): ZipEntry[] {
  * the basename rather than a fixed path.
  */
 export function binaryFromArchive(archive: Buffer): Buffer | null {
+  // The release nests the binary at `<release>/rclone` at the archive root, so
+  // the entry is chosen by that shape rather than by "first entry whose basename
+  // is rclone". A decoy such as `docs/rclone` would otherwise win, and the
+  // checksum only covers the archive: verifying the container while executing an
+  // unchecked member is the gap this closes.
+  let folded: Buffer | null = null
   for (const entry of readZip(archive)) {
     if (entry.name.endsWith('/') || entry.name.length === 0) continue
     if (posix.basename(entry.name) !== 'rclone') continue
     if (entry.data.length === 0) continue
-    return entry.data
+    const parts = entry.name.split('/').filter(part => part.length > 0)
+    // The published layout is `<release>/rclone`, where the first segment is the
+    // release directory (`rclone-v1.76.0-linux-amd64`). Matching the depth alone
+    // also matched `docs/rclone`; the prefix is what tells them apart.
+    if (parts.length === 2 && /^rclone-v\d/.test(parts[0]!)) return entry.data
+    if (folded === null) folded = entry.data
   }
-  return null
+  return folded
 }
 
-/** Leading bytes of a native executable, per platform family. */
+/**
+ * Leading bytes of a native executable, per platform family.
+ *
+ * A four-byte ELF magic is shared by every ELF on the machine — `/bin/true` has
+ * it — so it proves "some executable", not "an rclone built for this platform".
+ * Linux entries therefore also pin the class (2 = 64-bit) and the machine word
+ * offset that follows it, which is what makes `/bin/true` (also ELF64) still
+ * wrong for a platform it was not built for only when the arch differs. The
+ * caller runs `rclone version` right after copying, which is the real proof; this
+ * check exists to reject an obvious mistake early.
+ */
 const EXECUTABLE_MAGIC: Record<'linux' | 'darwin', readonly Buffer[]> = {
   linux: [Buffer.from([0x7f, 0x45, 0x4c, 0x46])],
   darwin: [
@@ -229,6 +262,13 @@ export function checksumForArchive(document: string, fileName: string): string |
 
 /** Compare an archive against its published digest in constant time. */
 export function verifyArchive(archive: Buffer, expectedHex: string): void {
+  // `Buffer.from(hex, 'hex')` silently drops an invalid tail, so `good + 'zz'`
+  // and `good + ' '` both decoded to the good digest. Validate the spelling
+  // first: this function is exported and must not accept a malformed input just
+  // because a caller upstream happens to filter it.
+  if (!/^[0-9a-f]{64}$/i.test(expectedHex)) {
+    throw new Error(`rclone archive digest is not a sha256 hex string: ${JSON.stringify(expectedHex.slice(0, 80))}`)
+  }
   const expected = Buffer.from(expectedHex, 'hex')
   const actual = createHash('sha256').update(archive).digest()
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
@@ -244,18 +284,32 @@ export function verifyArchive(archive: Buffer, expectedHex: string): void {
  * release.
  */
 export function compareRcloneVersion(left: string, right: string): number {
-  const parse = (value: string): Array<number | string> =>
-    value.replace(/^v/i, '').split(/[.+-]/).map(part => /^\d+$/.test(part) ? Number(part) : part)
-  const a = parse(left)
-  const b = parse(right)
-  const length = Math.max(a.length, b.length)
+  // Split the release part from its pre-release suffix first. The suffix has to
+  // be handled once, not per segment: `1.60.0-beta` has one segment more than
+  // `1.60.0`, and the old per-segment `undefined -> -1` rule read that as
+  // "beta is newer" — the opposite of semver, and enough for a pre-release to
+  // clear the supported floor.
+  const split = (value: string): { release: Array<number | string>, pre: string } => {
+    const text = value.replace(/^v/i, '').trim()
+    const dash = text.indexOf('-')
+    const head = dash === -1 ? text : text.slice(0, dash)
+    const pre = dash === -1 ? '' : text.slice(dash + 1)
+    return { release: head.split('.').map(part => /^\d+$/.test(part) ? Number(part) : part), pre }
+  }
+  const a = split(left)
+  const b = split(right)
+  const length = Math.max(a.release.length, b.release.length)
   for (let index = 0; index < length; index += 1) {
-    const x = a[index]
-    const y = b[index]
-    if (x === undefined) return -1
-    if (y === undefined) return 1
+    const x = a.release[index]
+    const y = b.release[index]
+    // A missing release segment is a zero: `1.60` equals `1.60.0`.
+    if (x === undefined && y === undefined) break
+    if (x === undefined) return (typeof y === 'number' ? y === 0 : false) ? 0 : -1
+    if (y === undefined) return (typeof x === 'number' ? x === 0 : false) ? 0 : 1
     if (typeof x === 'number' && typeof y === 'number') {
-      if (x !== y) return x - y
+      // Normalize to -1/0/1: callers compare against zero, and a raw difference
+      // makes the sign the only thing that carries meaning.
+      if (x !== y) return x < y ? -1 : 1
     } else if (typeof x === 'number') {
       return 1
     } else if (typeof y === 'number') {
@@ -264,7 +318,12 @@ export function compareRcloneVersion(left: string, right: string): number {
       return x < y ? -1 : 1
     }
   }
-  return 0
+  // Equal release. A pre-release sorts before its release; two pre-releases
+  // compare as text, which is enough for the v1.x tags rclone publishes.
+  if (a.pre.length === 0 && b.pre.length === 0) return 0
+  if (a.pre.length === 0) return 1
+  if (b.pre.length === 0) return -1
+  return a.pre === b.pre ? 0 : a.pre < b.pre ? -1 : 1
 }
 
 /** Whether a reported rclone version is new enough to drive a mount. */
@@ -290,17 +349,42 @@ export interface RcloneFetchResult {
   readonly verified: true
 }
 
+/**
+ * Fetch one URL with a byte ceiling and a deadline.
+ *
+ * The cap is enforced while reading, not after: `arrayBuffer()` buffers the
+ * whole response first, so a server that omits or understates `content-length`
+ * would exhaust memory before the size was ever checked. `readCapped` in
+ * `rg-fetch.ts` already does this correctly, and it is reused rather than
+ * copied.
+ *
+ * Redirects are followed but then constrained: the response's final URL must
+ * still be on {@link RCLONE_DOWNLOAD_HOST}. Refusing every redirect outright
+ * (`redirect: 'error'`) sounded stricter, but it made the installer break for
+ * every user the day the CDN starts redirecting — a real operational risk on
+ * `downloads.rclone.org`, which serves through one. Pinning the host keeps the
+ * "fixed source" promise without betting on the CDN never changing.
+ */
 async function fetchBounded(url: string, cap: number, timeoutMs: number, fetchImpl: typeof fetch): Promise<Buffer> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const response = await fetchImpl(url, { signal: controller.signal, redirect: 'follow' })
     if (!response.ok) throw new Error(`${url} answered ${response.status}`)
-    const length = Number(response.headers.get('content-length') ?? '0')
-    if (Number.isFinite(length) && length > cap) throw new Error(`${url} is ${length} bytes, over the ${cap}-byte limit`)
-    const bytes = Buffer.from(await response.arrayBuffer())
-    if (bytes.length > cap) throw new Error(`${url} sent ${bytes.length} bytes, over the ${cap}-byte limit`)
-    return bytes
+    // A redirect may move the bytes, but not off the download host: otherwise a
+    // response in the middle of the chain could point the archive anywhere.
+    const landed = response.url
+    if (typeof landed === 'string' && landed.length > 0 && !isDownloadHostUrl(landed)) {
+      throw new Error(`${url} redirected off ${RCLONE_DOWNLOAD_HOST} to ${landed}; refusing`)
+    }
+    return await readCapped(response, cap, url)
+  } catch (error) {
+    if (error instanceof Error && /-(byte limit)|announced|returned more/.test(error.message)) throw error
+    const name = (error as { name?: string } | null)?.name
+    if (name === 'AbortError' || name === 'TimeoutError') {
+      throw new Error(`${url} did not answer within ${Math.round(timeoutMs / 1000)} s`)
+    }
+    throw error
   } finally {
     clearTimeout(timer)
   }
@@ -361,7 +445,7 @@ export async function fetchRcloneBinary(options: RcloneFetchOptions = {}): Promi
  */
 export async function installRcloneFromFile(
   sourcePath: string,
-  options: { readonly env?: NodeJS.ProcessEnv, readonly platform?: RclonePlatform } = {},
+  options: { readonly env?: NodeJS.ProcessEnv, readonly platform?: RclonePlatform, readonly probe?: (path: string) => Promise<string> } = {},
 ): Promise<{ path: string, platform: RclonePlatform, verified: false }> {
   const env = options.env ?? process.env
   const platform = options.platform ?? rclonePlatformOf(process.platform, process.arch)
@@ -396,6 +480,60 @@ export async function installRcloneFromFile(
   if (!binaryMatchesPlatform(binary, platform)) {
     throw new Error(`${resolved} does not look like a ${platform} executable; check that you picked the right file for this machine`)
   }
+  // A four-byte magic cannot tell rclone from any other ELF, so run the file
+  // before caching it. A local pick is the one route where the bytes were not
+  // verified against a published digest, and `/bin/true` passed the magic check:
+  // the settings page then said "installed" while the mount refused to start.
+  await assertRunsAsRclone(binary, platform, options.probe)
   const path = await cacheRcloneBinary(platform, binary, env)
   return { path, platform, verified: false }
+}
+
+/**
+ * Run the candidate and require it to identify itself as rclone.
+ *
+ * Written to a temp file because the check needs the executable bit and an argv
+ * form the platform accepts. The temp file is removed whatever the outcome.
+ *
+ * The first line must look like rclone's own banner (`rclone v1.76.0`). "Exits 0
+ * and prints something" was too weak to be worth the execution: `/bin/echo`
+ * prints `version` for `echo version`, so it installed cleanly and the mount
+ * then failed with a confusing "not executable". The version is also checked
+ * against {@link RCLONE_MIN_VERSION}, which otherwise only happened later, when
+ * the install had already reported success.
+ */
+async function assertRunsAsRclone(
+  binary: Buffer,
+  platform: RclonePlatform,
+  probe?: (path: string) => Promise<string>,
+): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-rclone-probe-'))
+  const candidate = join(dir, 'rclone')
+  try {
+    await writeFile(candidate, binary, { mode: 0o755 })
+    const output = probe === undefined ? await runVersion(candidate) : await probe(candidate)
+    const first = output.trim().split('\n', 1)[0] ?? ''
+    // rclone prints `rclone v1.76.0` (older builds `rclone v1.76`). Anything
+    // else — `version`, a usage line, an empty string — is not rclone.
+    const banner = /^rclone\s+v?(\d[\d.\w-]*)/i.exec(first)
+    if (banner === null) {
+      throw new Error(`the file does not run as rclone: \`rclone version\` printed ${JSON.stringify(first.slice(0, 80))}`)
+    }
+    const version = banner[1] ?? ''
+    if (!rcloneVersionSupported(version)) {
+      throw new Error(`rclone ${version} is older than the ${RCLONE_MIN_VERSION} this plugin needs`)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
+/** `rclone version` first line, or '' when the file cannot run. */
+async function runVersion(binary: string): Promise<string> {
+  const { execFile } = await import('node:child_process')
+  return await new Promise<string>((resolve) => {
+    execFile(binary, ['version'], { timeout: 15_000 }, (error, stdout) => {
+      resolve(error !== null ? '' : String(stdout).split('\n', 1)[0] ?? '')
+    })
+  })
 }

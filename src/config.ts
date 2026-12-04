@@ -368,11 +368,6 @@ export function readConfig(raw: unknown): PluginConfig {
 }
 
 /**
- * A transfer limit as a non-negative integer. `0` is the documented "no limit"
- * sentinel, so it must survive; a negative, fractional, or non-numeric value
- * falls back to the default instead of silently disabling a guard.
- */
-/**
  * A directory-cache lifetime as a bounded positive integer.
  *
  * Zero is not a valid value: rclone treats `0` as "no caching at all", which
@@ -384,6 +379,11 @@ export function normalizeMountCacheSeconds(value: unknown, fallback = MOUNT_DIR_
   return Math.min(MOUNT_DIR_CACHE_SECONDS_MAX, Math.floor(value))
 }
 
+/**
+ * A transfer limit as a non-negative integer. `0` is the documented "no limit"
+ * sentinel, so it must survive; a negative, fractional, or non-numeric value
+ * falls back to the default instead of silently disabling a guard.
+ */
 export function normalizeTransferLimit(value: unknown, fallback = 0): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return fallback
   return Math.floor(value)

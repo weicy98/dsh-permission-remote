@@ -501,7 +501,17 @@ export class Core {
   private remoteRootApplied = false
   /** tool/call args for the approval-detail bridge, bounded and per session. */
   private readonly toolCalls = new Map<string, { filePath?: string, cwd?: string }>()
-  private readonly sessionCwds = new Map<string, string>()
+  /**
+   * The live cwd of each session.
+   *
+   * Only the path is kept. The Session object itself is not cached here: it is
+   * looked up from the agent registry when the sandbox policy needs it
+   * (`liveSession`), because `sandboxPolicy.resolve({ session })` reads through
+   * the real object and a stand-in carrying only `header.cwd` throws inside the
+   * projection service — which turned "is this session sandboxed" into a
+   * permanent `read-only`.
+   */
+  private readonly sessionCwds = new Map<string, { cwd: string }>()
   /**
    * Delivery snapshots, opened for the root that was in force when they were
    * last used.
@@ -718,13 +728,14 @@ export class Core {
     // write channel around its own sandbox. With no session here, the standing
     // mode is the best available answer.
     let sawSession = false
-    for (const cwd of this.sessionCwds.values()) {
+    for (const [sessionId, entry] of this.sessionCwds) {
+      const cwd = entry.cwd
       const route = routeByCwd(cwd)
       if (route.kind !== 'remote') continue
       if (route.hostId !== hostId) continue
       if (route.remoteCwd !== remotePath && !remotePathInside(remotePath, route.remoteCwd)) continue
       sawSession = true
-      if (this.sessionModeOf(cwd) !== 'danger-full-access') return true
+      if (this.sessionModeOf(sessionId) !== 'danger-full-access') return true
     }
     if (sawSession) return false
     // No live session in this workspace: fall back to the standing mode.
@@ -737,20 +748,35 @@ export class Core {
   }
 
   /**
-   * The sandbox mode of one live session, from its cwd.
+   * The sandbox mode of one live session.
    *
-   * The policy service keys on a Session object, which this map does not hold;
-   * `resolveMode` is the same seam the tools use and accepts a session-shaped
-   * request. An unresolvable answer is reported as sandboxed so callers fail
-   * closed.
+   * The policy service keys on a real Session object — it reads
+   * `session.snapshotEvents()` through the projection service, so a stand-in
+   * carrying only `header.cwd` throws there and every answer became
+   * read-only. The object is therefore looked up from the agent registry. An
+   * unresolvable answer is reported as sandboxed so callers fail closed.
    */
-  private sessionModeOf(cwd: string): string {
+  private sessionModeOf(sessionId: string): string {
+    const session = this.liveSession(sessionId)
+    // No Session object means the projection service cannot answer, and a
+    // fabricated `{ header }` stand-in throws there (it needs snapshotEvents).
+    // Report "sandboxed" so the caller mounts read-only: the conservative
+    // direction, and that fallback is documented rather than silent.
+    if (session === undefined) return 'read-only'
     try {
-      const resolved = this.ctx.sandboxPolicy.resolve({ session: { header: { cwd } } as never })
-      return resolved.mode
+      return this.ctx.sandboxPolicy.resolve({ session }).mode
     } catch {
       return 'read-only'
     }
+  }
+
+  /** The live Session object for an id, from the agent registry. */
+  private liveSession(sessionId: string): object | undefined {
+    const agents = this.ctx.get('agents') as { list?: () => AgentLike[] } | undefined
+    for (const agent of agents?.list?.() ?? []) {
+      if (agent.session?.id === sessionId && agent.session !== undefined) return agent.session
+    }
+    return undefined
   }
 
   /**
@@ -1337,9 +1363,23 @@ export class Core {
       if (this.mountEnabledFor(row.hostId)) continue
       await this.mounts?.release(row.hostId, row.remotePath).catch(() => undefined)
     }
+    // One host at a time, every host in parallel.
+    //
+    // Serial everywhere made a dead host cost one deadline per workspace — four
+    // workspaces, four minutes, longer than the health-check interval. Fully
+    // parallel is the opposite mistake: six workspaces on one host fork six
+    // rclone daemons and six `ssh-keyscan` runs at the same sshd, which is the
+    // burst the user feels as a stall. Grouping keeps the total bounded by the
+    // slowest host while each host is still approached one mount at a time.
+    const byHost = new Map<string, string[]>()
     for (const row of rows) {
-      await this.ensureMount(row.hostId, row.remotePath)
+      const list = byHost.get(row.hostId)
+      if (list === undefined) byHost.set(row.hostId, [row.remotePath])
+      else list.push(row.remotePath)
     }
+    await Promise.all([...byHost].map(async ([hostId, paths]) => {
+      for (const remotePath of paths) await this.ensureMount(hostId, remotePath)
+    }))
   }
 
   /** The effective placeholder root and the built-in default. */
@@ -2092,7 +2132,7 @@ export class Core {
   rememberSessionEvent(sessionId: string | undefined, event: { type: string, data?: { cwd?: string, callId?: string, name?: string, arguments?: string } }): void {
     if (sessionId === undefined) return
     if (event.type === 'working-directory/change' && typeof event.data?.cwd === 'string') {
-      this.sessionCwds.set(sessionId, event.data.cwd)
+      this.sessionCwds.set(sessionId, { ...this.sessionCwds.get(sessionId), cwd: event.data.cwd })
       if (this.sessionCwds.size > 1024) {
         const oldest = this.sessionCwds.keys().next().value
         if (oldest !== undefined) this.sessionCwds.delete(oldest)
@@ -2114,7 +2154,7 @@ export class Core {
         // A malformed/truncated argument string only loses presentation detail.
       }
     }
-    this.toolCalls.set(`${sessionId}\0${event.data.callId}`, { filePath, cwd: this.sessionCwds.get(sessionId) })
+    this.toolCalls.set(`${sessionId}\0${event.data.callId}`, { filePath, cwd: this.sessionCwds.get(sessionId)?.cwd })
     if (this.toolCalls.size > 1024) {
       const oldest = this.toolCalls.keys().next().value
       if (oldest !== undefined) this.toolCalls.delete(oldest)
@@ -2332,8 +2372,38 @@ export interface MountStatusView {
   readonly hostAddress: string
 }
 
-/** How often a mounted workspace is checked for still being mounted. */
-export const MOUNT_WATCH_INTERVAL_MS = 30_000
+/**
+ * Wrap a periodic sweep so overlapping runs are impossible.
+ *
+ * `setInterval` keeps a fixed clock: it fires whether or not the previous run
+ * finished. A sweep can spend {@link MOUNT_TIMEOUT_MS} per workspace on an
+ * unreachable host, so without this a slow sweep would pile up and each
+ * generation would fight the last over the same mounts. A tick that lands while
+ * a run is in flight is dropped; the next tick sees whatever the run changed.
+ */
+export function serialSweep(
+  run: () => Promise<void>,
+  onError: (error: unknown) => void,
+): () => void {
+  let inFlight = false
+  return () => {
+    if (inFlight) return
+    inFlight = true
+    void run()
+      .catch(onError)
+      .finally(() => { inFlight = false })
+  }
+}
+
+/**
+ * How often a mounted workspace is checked for still being mounted.
+ *
+ * It must be longer than one mount attempt can take, or a check would start
+ * while the previous attempt is still inside its own deadline
+ * (`MOUNT_TIMEOUT_MS`, 60 s). Two minutes also means a dead mount is noticed
+ * well inside the directory-cache window an operator would already find odd.
+ */
+export const MOUNT_WATCH_INTERVAL_MS = 120_000
 
 export const MOUNT_MANUAL_INSTALL: readonly MountInstallHint[] = Object.freeze([
   { title: 'Debian/Ubuntu', command: 'sudo apt-get update; sudo apt-get install -y rclone' },
@@ -2943,8 +3013,9 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
   })
   // Bring back the mounts an earlier run had. FUSE mounts do not survive a
   // restart, so the placeholder would be empty again until something recreates
-  // them. Sequential on purpose: each mount forks a daemon, and a burst of them
-  // against one host is what the user notices as a stall.
+  // them. Hosts mount in parallel while each host's own workspaces mount in
+  // turn: a host that is down costs one deadline, not one per workspace, but a
+  // single sshd never sees a burst of daemons.
   /**
    * Periodic mount health check.
    *
@@ -2954,14 +3025,20 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
    * per mount (a few milliseconds), and it is skipped entirely while no mount is
    * enabled, so it costs nothing in the default configuration.
    *
-   * 30 s is deliberately far longer than the directory cache: a shorter tick
-   * would spend more time probing than the failure it detects.
+   * Two minutes is far longer than the directory cache, so a tick never
+   * competes with the reads it protects. It is also longer than one mount
+   * attempt (`MOUNT_TIMEOUT_MS`, 60 s), and the sweep itself is serialised so a
+   * slow one cannot stack up behind the timer.
    */
-  const mountWatch = setInterval(() => {
-    void core.reconcileMountsLive().catch((error: unknown) => {
-      ctx.logger?.warn(`[@dsh-permission-remote] mount health check failed: ${error instanceof Error ? error.message : String(error)}`)
-    })
-  }, MOUNT_WATCH_INTERVAL_MS)
+  // `setInterval` fires on a fixed clock and does not wait for the previous run,
+  // so a slow sweep would stack up. One in flight at a time: a tick that lands
+  // during a sweep is skipped, and the next one picks up whatever it found.
+  const guardedSweep = serialSweep(async () => {
+    await core.reconcileMountsLive()
+  }, (error: unknown) => {
+    ctx.logger?.warn(`[@dsh-permission-remote] mount health check failed: ${error instanceof Error ? error.message : String(error)}`)
+  })
+  const mountWatch = setInterval(guardedSweep, MOUNT_WATCH_INTERVAL_MS)
   // An unref'd timer must not keep the process alive on its own.
   mountWatch.unref?.()
   ctx.effect(() => () => clearInterval(mountWatch))

@@ -60,6 +60,8 @@ async function harness(options: {
   rclone?: string | undefined
   entries?: string[]
   readOnly?: boolean
+  /** Supplies the directory-cache seconds, mirroring `deps.dirCacheSecondsOf`. */
+  dirCacheSeconds?: () => number
 }) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-mount-'))
   const stateDir = join(root, '.mount')
@@ -83,7 +85,12 @@ async function harness(options: {
     logger: { warn: message => warnings.push(message), info: () => undefined },
     scanKeys: async () => keyscanLine(seeded.blob),
     readOnlyFor: () => options.readOnly === true,
+    dirCacheSecondsOf: options.dirCacheSeconds,
     isMounted: async path => mounts.has(path),
+    // Injected so no test here forks the system `fusermount3`/`umount`. Without
+    // it the suite passed because this machine has no /dev/fuse, not because the
+    // unmount behaved.
+    unmount: async path => { unmounted.push(path); mounts.delete(path) },
     spawnMount: async (binary, argv, logFile) => {
       calls.push({ binary, argv, logFile })
       // Simulate rclone: `--daemon` succeeds and the path becomes a mountpoint.
@@ -306,14 +313,56 @@ test('ensure: refuses to mount over a key it does not trust', async () => {
   }
 })
 
-test('ensure: a directory that is already mounted is adopted, not remounted', async () => {
-  const { manager, root, mounts, calls } = await harness({ rclone: '/usr/bin/rclone' })
+test('ensure: an already-mounted path of unknown mode is remounted when read-only is required', async () => {
+  // The dangerous direction. An earlier version recorded `readOnly: true` and
+  // returned, so a WRITABLE mount was adopted while the record claimed the
+  // write channel had been closed — the record lied about a security guarantee.
+  const alive = new Set<string>()
+  let wantReadOnly = true
+  const h = await recoveryHarness({ alive, readOnly: () => wantReadOnly })
+  try {
+    const placeholder = mapRemoteToLocal(host().id, '/srv/app', { ...process.env, DSH_SSH_REMOTE_ROOT: h.root })!
+    // A mount this process did not create: no record, kernel mode unknown.
+    alive.add(placeholder)
+    assert.equal(await h.manager.ensure(host().id, '/srv/app'), 'mounted')
+    // It must be replaced, not adopted: only a remount can apply read-only.
+    assert.deepEqual(h.order, ['unmount', 'spawn'], `order was ${h.order.join(',')}`)
+    assert.equal(h.unmounted[0], placeholder, 'the unknown mount was the one released')
+    assert.equal(h.manager.list()[0]!.readOnly, true)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('ensure: an already-mounted path is adopted as read-only, then remounted when writable is required', async () => {
+  // With no record this process did not create the mount, so its write mode is
+  // unknown. It is recorded as read-only (the safe assumption), and because the
+  // caller here wants a writable mount it is replaced. Claiming the wanted mode
+  // instead would have recorded an unknown mount as writable.
+  const { manager, root, mounts, calls } = await harness({ rclone: '/usr/bin/rclone', readOnly: false })
   try {
     const placeholder = join(root, host().id, Buffer.from('/srv/app').toString('base64url'))
     mounts.add(placeholder)
     assert.equal(await manager.ensure(host().id, '/srv/app'), 'mounted')
     assert.equal(stateOf(manager, host().id, '/srv/app'), 'mounted')
-    assert.equal(calls.length, 0, 'nothing to do when the mount is already up')
+    assert.equal(calls.length, 1, 'a writable requirement replaces an adopted-as-read-only mount')
+    assert.equal(calls[0]!.argv.includes('--read-only'), false, 'and the replacement is writable')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('ensure: a mount this process created and already read-only is left alone', async () => {
+  // Adoption is only wrong for a mount of UNKNOWN mode. Once this process made
+  // it read-only, the record is evidence and a second `ensure` must not churn.
+  const { manager, root, mounts, calls } = await harness({ rclone: '/usr/bin/rclone', readOnly: true })
+  try {
+    const placeholder = join(root, host().id, Buffer.from('/srv/app').toString('base64url'))
+    // Create it through the manager so it is recorded with a proven mode.
+    assert.equal(await manager.ensure(host().id, '/srv/app'), 'mounted')
+    assert.equal(calls.length, 1, 'the first call mounts')
+    assert.equal(await manager.ensure(host().id, '/srv/app'), 'mounted')
+    assert.equal(calls.length, 1, 'a known read-only mount that still matches is not remounted')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -443,14 +492,26 @@ printf '%s' '${encoded}'
   return path
 }
 
-test('obscureWithRclone: passes the password on stdin and returns the encoded value', async () => {
+test('obscureWithRclone: passes the password on stdin, never on argv', async () => {
   const { obscureWithRclone } = await import('../src/mount-manager.ts')
   const dir = await mkdtemp(join(tmpdir(), 'dsh-obscure-'))
   try {
-    // A stub that echoes a fixed encoded value; stdin must not appear in argv.
-    const stub = await stubObscurer(dir, 'hunter2', 'ENCODED-VALUE')
+    // The stub records its argv and reads stdin, so both halves are observable:
+    // the old stub echoed a constant without reading stdin, so sending the
+    // password as an argument also passed.
+    const argvFile = join(dir, 'argv.txt')
+    const stdinFile = join(dir, 'stdin.txt')
+    const stub = join(dir, 'stub-rclone')
+    await writeFile(stub, `#!/bin/sh
+printf '%s\\n' "$*" > '${argvFile}'
+cat > '${stdinFile}'
+printf '%s' 'ENCODED-VALUE'
+`, { mode: 0o755 })
     const result = await obscureWithRclone(stub, 'hunter2')
     assert.equal(result, 'ENCODED-VALUE')
+    const argv = await readFile(argvFile, 'utf8')
+    assert.ok(!argv.includes('hunter2'), `the password must not reach argv, saw: ${argv.trim()}`)
+    assert.equal((await readFile(stdinFile, 'utf8')), 'hunter2', 'and it does reach stdin')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -517,6 +578,9 @@ test('ensure: a live mount is remounted when the required mode changes', async (
       scanKeys: async () => keyscanLine(raw.toString('base64')),
       readOnlyFor: () => readOnly,
       isMounted: async path => mounts.has(path),
+      // No real `fusermount3`: the remount under test is the module's decision,
+      // not the host's unmount tool.
+      unmount: async path => { mounts.delete(path) },
       spawnMount: async (_binary, argv) => {
         argvSeen.push([...argv])
         const target = argv[argv.indexOf('mount') + 2]
@@ -620,12 +684,17 @@ test('spawnMountProcess: a missing binary rejects instead of reporting success',
 // ---------------------------------------------------------------------------
 
 /** A manager over a temp root where the mount liveness is controlled by `alive`. */
-async function recoveryHarness(options: { alive: Set<string>, failMount?: boolean, maxAttempts?: number }) {
+async function recoveryHarness(options: { alive: Set<string>, failMount?: boolean, maxAttempts?: number, readOnly?: () => boolean }) {
   const { createHash } = await import('node:crypto')
   const root = await mkdtemp(join(tmpdir(), 'dsh-mount-recover-'))
   const raw = Buffer.from('recover'.repeat(8))
   const fingerprint = `SHA256:${createHash('sha256').update(raw).digest('base64').replace(/=+$/, '')}`
   const unmounted: string[] = []
+  // One ordered log across both seams. Counting each separately cannot show that
+  // an unmount happened BEFORE the next spawn, which is the only order that
+  // works: rclone refuses a non-empty mountpoint, and the module's own header
+  // says so.
+  const order: string[] = []
   let spawns = 0
   const manager = createMountManager({
     hostOf: () => host({ auth: 'key', privateKeyPath: '/k', fingerprint }),
@@ -635,10 +704,13 @@ async function recoveryHarness(options: { alive: Set<string>, failMount?: boolea
     stateDir: () => join(root, '.mount'),
     scanKeys: async () => keyscanLine(raw.toString('base64')),
     maxRecoveryAttempts: options.maxAttempts,
+    // Read at call time, so a test can flip the required mode between calls.
+    readOnlyFor: () => options.readOnly?.() === true,
     isMounted: async path => options.alive.has(path),
-    unmount: async path => { unmounted.push(path) },
+    unmount: async path => { unmounted.push(path); order.push('unmount') },
     spawnMount: async (_binary, argv) => {
       spawns += 1
+      order.push('spawn')
       if (options.failMount === true) return { code: 1, stderr: 'boom' }
       const target = argv[argv.indexOf('mount') + 2]
       if (typeof target === 'string') options.alive.add(target)
@@ -648,7 +720,7 @@ async function recoveryHarness(options: { alive: Set<string>, failMount?: boolea
   const events: string[] = []
   manager.onChange(record => events.push(`${record.state}:${record.remotePath}:${record.reason}`))
   return {
-    root, manager, unmounted, events,
+    root, manager, unmounted, events, order,
     spawns: () => spawns,
     cleanup: async () => { await rm(root, { recursive: true, force: true }) },
   }
@@ -1053,4 +1125,239 @@ test('ensure: rclone exiting 0 is rechecked, and a dead mount is reported failed
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+// ---------------------------------------------------------------------------
+// Coverage the review found missing. Each of these was mutated and survived.
+// ---------------------------------------------------------------------------
+
+test('coversPath: a sibling that shares a textual prefix is not covered', async () => {
+  // `coversPath` is the zero-copy test `present` uses; a loose prefix match would
+  // let a delivery name a path that is not under the mount.
+  const alive = new Set<string>()
+  const h = await recoveryHarness({ alive })
+  try {
+    await h.manager.ensure(host().id, '/srv/app')
+    const root = h.manager.list()[0]!.localPath
+    assert.equal(h.manager.coversPath(root), true, 'the mount root itself')
+    assert.equal(h.manager.coversPath(`${root}/sub/file`), true, 'a child')
+    assert.equal(h.manager.coversPath(`${root}-sibling/file`), false, 'a sibling sharing the prefix')
+    assert.equal(h.manager.coversPath(`${root}x`), false, 'a name that only starts the same')
+    assert.equal(h.manager.coversPath(''), false)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('release: drops exactly one record and really unmounts it', async () => {
+  const h = await recoveryHarness({ alive: new Set() })
+  try {
+    await h.manager.ensure(host().id, '/srv/a')
+    await h.manager.ensure(host().id, '/srv/b')
+    assert.equal(h.manager.list().length, 2)
+    await h.manager.release(host().id, '/srv/a')
+    // One, not zero: `releaseAll` only counted length before, so releasing a
+    // single record also passed.
+    assert.equal(h.manager.list().length, 1)
+    assert.equal(h.manager.list()[0]!.remotePath, '/srv/b')
+    assert.equal(h.unmounted.length, 1, 'the release reached unmount')
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('releaseHost: unmounts every workspace of that host, not just one', async () => {
+  const alive = new Set<string>()
+  const h = await recoveryHarness({ alive })
+  try {
+    await h.manager.ensure(host().id, '/srv/a')
+    await h.manager.ensure(host().id, '/srv/b')
+    await h.manager.ensure('h1111111111111abc', '/srv/c')
+    assert.equal(h.manager.list().length, 3)
+    await h.manager.releaseHost(host().id)
+    assert.equal(h.manager.list().length, 1, 'the other host survives')
+    assert.equal(h.manager.list()[0]!.hostId, 'h1111111111111abc')
+    // Two of this host's workspaces were unmounted. Dropping only the first
+    // would have left the second mounted in the real world.
+    assert.equal(h.unmounted.length, 2, 'both of the host rows were released')
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('spawnMountProcess: a mount that never settles is killed at the deadline', async () => {
+  // MEASURED: `--daemon-wait` bounds only rclone's own handshake. Against an
+  // unreachable host the parent was still alive after 300 s, and the scheduled
+  // health check awaits this, so the wait needs its own deadline.
+  const { spawnMountProcess } = await import('../src/mount-manager.ts')
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-spawn-timeout-'))
+  try {
+    const log = join(dir, 'mount.log')
+    // A real child that ignores everything and sleeps: the kill has to come from
+    // the deadline, not from the child exiting.
+    const started = Date.now()
+    await assert.rejects(
+      () => spawnMountProcess('/bin/sh', ['-c', 'sleep 30'], log, undefined, 150),
+      /did not settle within 150 ms/,
+    )
+    const elapsed = Date.now() - started
+    assert.ok(elapsed < 5_000, `the deadline must win, took ${elapsed} ms`)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('spawnMountProcess: a child that exits is not waited on until the deadline', async () => {
+  const { spawnMountProcess } = await import('../src/mount-manager.ts')
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-spawn-ok-'))
+  try {
+    const log = join(dir, 'mount.log')
+    const started = Date.now()
+    const result = await spawnMountProcess('/bin/sh', ['-c', 'exit 3'], log, undefined, 60_000)
+    assert.equal(result.code, 3)
+    // The timer must be cleared, or the process would stay alive to the deadline.
+    assert.ok(Date.now() - started < 5_000, 'a fast exit returns immediately')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildMountArgv: bounds the handshake so an unreachable host fails early', async () => {
+  const { buildMountArgv } = await import('../src/mount-manager.ts')
+  const argv = buildMountArgv(
+    host({ fingerprint: 'pinned' }), '/srv/app', '/mnt/x', '/tmp/c.conf', '/tmp/mount.log', 3, false,
+  )
+  const at = argv.indexOf('--contimeout')
+  assert.notEqual(at, -1, 'without a connect timeout the deadline is the only bound')
+  assert.equal(argv[at + 1], '20s')
+  // It must be shorter than the process deadline, or it can never fire first.
+  const { MOUNT_TIMEOUT_MS } = await import('../src/mount-manager.ts')
+  assert.ok(20_000 < MOUNT_TIMEOUT_MS, 'the handshake bound is inside the process deadline')
+})
+
+test('ensure: a required write-mode change unmounts BEFORE mounting again', async () => {
+  // rclone refuses a mountpoint that is not empty, and a live FUSE mount is
+  // exactly that. A mutation that dropped the unmount used to leave every test
+  // green, so the ordering itself is what these assertions pin.
+  const alive = new Set<string>()
+  let wantReadOnly = false
+  const h = await recoveryHarness({ alive, readOnly: () => wantReadOnly })
+  try {
+    // Mount writable first.
+    assert.equal(await h.manager.ensure(host().id, '/srv/app'), 'mounted')
+    assert.deepEqual(h.order, ['spawn'], 'the first mount only spawns')
+    const target = h.manager.list()[0]!.localPath
+
+    // The workspace must now be read-only, which the live mount is not.
+    wantReadOnly = true
+    assert.equal(await h.manager.ensure(host().id, '/srv/app'), 'mounted')
+
+    // Unmount, then spawn: the order is the whole point.
+    assert.deepEqual(h.order, ['spawn', 'unmount', 'spawn'], `order was ${h.order.join(',')}`)
+    assert.equal(h.unmounted[0], target, 'the live mount was the one released')
+    assert.equal(h.manager.list()[0]!.readOnly, true, 'the new mount is recorded read-only')
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('ensure: an unchanged mode is left alone, so a healthy mount is not churned', async () => {
+  const alive = new Set<string>()
+  const h = await recoveryHarness({ alive, readOnly: () => true })
+  try {
+    await h.manager.ensure(host().id, '/srv/app')
+    await h.manager.ensure(host().id, '/srv/app')
+    await h.manager.ensure(host().id, '/srv/app')
+    assert.deepEqual(h.order, ['spawn'], 'only the first call mounts')
+    assert.equal(h.unmounted.length, 0)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('ensure: the directory cache comes from the caller, not a literal', async () => {
+  // The wiring was untested: replacing `deps.dirCacheSecondsOf()` with a literal
+  // survived, so the "default is 3 s" claim rested on a value no test read.
+  const h = await harness({ rclone: '/usr/bin/rclone', dirCacheSeconds: () => 7 })
+  try {
+    await h.manager.ensure(host().id, '/srv/app')
+    const argv = h.calls.at(-1)!.argv
+    const at = argv.indexOf('--dir-cache-time')
+    assert.notEqual(at, -1, 'the flag must be present')
+    assert.equal(argv[at + 1], '7s', 'the caller-supplied seconds reach rclone')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('ensure: with no caller value the mount still gets the documented default', async () => {
+  const h = await harness({ rclone: '/usr/bin/rclone' })
+  try {
+    await h.manager.ensure(host().id, '/srv/app')
+    const argv = h.calls.at(-1)!.argv
+    const at = argv.indexOf('--dir-cache-time')
+    const { MOUNT_DIR_CACHE_SECONDS_DEFAULT } = await import('../src/config.ts')
+    assert.equal(argv[at + 1], `${MOUNT_DIR_CACHE_SECONDS_DEFAULT}s`)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('buildMountArgv: the default cache matches the documented default', async () => {
+  const { buildMountArgv, MOUNT_DIR_CACHE_SECONDS_FALLBACK } = await import('../src/mount-manager.ts')
+  const { MOUNT_DIR_CACHE_SECONDS_DEFAULT } = await import('../src/config.ts')
+  // The default used to say 10 while the config and the README said 3.
+  assert.equal(MOUNT_DIR_CACHE_SECONDS_FALLBACK, MOUNT_DIR_CACHE_SECONDS_DEFAULT)
+  const argv = buildMountArgv(host({ fingerprint: 'pinned' }), '/srv/app', '/mnt/x', '/tmp/c.conf', '/tmp/m.log')
+  const at = argv.indexOf('--dir-cache-time')
+  assert.equal(argv[at + 1], `${MOUNT_DIR_CACHE_SECONDS_DEFAULT}s`)
+})
+
+
+test('scanHostKeys: repeated mounts of one host reuse a single scan', async () => {
+  // Every mount used to shell out to `ssh-keyscan`, so six workspaces on one host
+  // meant six scans of the same sshd. The stub stands in for `ssh-keyscan` itself
+  // so the cache can be observed without needing a live sshd.
+  const { scanHostKeysCached, clearKeyscanCache } = await import('../src/mount-manager.ts')
+  clearKeyscanCache()
+  const calls: Array<[string, number]> = []
+  const scanner = async (host: string, port: number): Promise<string> => {
+    calls.push([host, port])
+    return `127.0.0.1 ssh-ed25519 ${'A'.repeat(40)}`
+  }
+  const now = 1_000
+  await scanHostKeysCached('10.0.0.1', 22, scanner, () => now)
+  await scanHostKeysCached('10.0.0.1', 22, scanner, () => now + 1_000)
+  assert.equal(calls.length, 1, 'a second call inside the TTL must not rescan')
+  // A different port is a different scan: `sshd` on another port has its own key.
+  await scanHostKeysCached('10.0.0.1', 2222, scanner, () => now)
+  assert.equal(calls.length, 2)
+  // Past the TTL it scans again, so a rotated key is picked up.
+  await scanHostKeysCached('10.0.0.1', 22, scanner, () => now + 10 * 60_000)
+  assert.equal(calls.length, 3)
+  clearKeyscanCache()
+})
+
+test('scanHostKeysCached: a failed scan is not cached, so one error does not wedge the host', async () => {
+  const { scanHostKeysCached, clearKeyscanCache } = await import('../src/mount-manager.ts')
+  clearKeyscanCache()
+  let calls = 0
+  const flaky = async (): Promise<string> => {
+    calls += 1
+    if (calls === 1) throw new Error('scan failed')
+    return '127.0.0.1 ssh-ed25519 AAAA'
+  }
+  // The first attempt rejects...
+  await assert.rejects(() => scanHostKeysCached('10.0.0.2', 22, flaky, () => 1_000), /scan failed/)
+  // ...and the second must reach the scanner again, not be served a cached miss.
+  const keys = await scanHostKeysCached('10.0.0.2', 22, flaky, () => 1_001)
+  assert.equal(calls, 2, 'a failed scan must be retried, not cached')
+  assert.equal(keys, '127.0.0.1 ssh-ed25519 AAAA')
+  // An empty answer is also not cached: it proves nothing about the host key.
+  let empties = 0
+  const empty = async (): Promise<string> => { empties += 1; return '' }
+  await scanHostKeysCached('10.0.0.3', 22, empty, () => 1_000)
+  await scanHostKeysCached('10.0.0.3', 22, empty, () => 1_001)
+  assert.equal(empties, 2, 'an empty scan is retried')
+  clearKeyscanCache()
 })
